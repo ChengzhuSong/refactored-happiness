@@ -26,6 +26,8 @@ except Exception:
 REGION_NAMES = ['upper-left','upper-middle','upper-right',
                 'middle-left','middle','middle-right',
                 'lower-left','lower-middle','lower-right']
+X_BAND_NAMES = ['left', 'middle', 'right']
+Y_BAND_NAMES = ['upper', 'middle', 'lower']
 
 # fixed color palette for regions (one color per region, stable order)
 REGION_COLORS = {
@@ -39,9 +41,19 @@ REGION_COLORS = {
     'lower-middle': '#7f7f7f',
     'lower-right': '#bcbd22',
 }
+BAND_COLORS = {
+    'left': '#1f77b4',
+    'middle': '#2ca02c',
+    'right': '#d62728',
+    'upper': '#ff7f0e',
+    'lower': '#9467bd',
+}
+ALL_REGION_COLORS = {**REGION_COLORS, **BAND_COLORS}
 
 
-def add_region_labels(df, region_n=3):
+def add_region_labels(df, region_n=3, region_mode='grid'):
+    if region_mode == 'none':
+        return df
     if 'region' in df.columns:
         return df
     if not all(c in df.columns for c in ('midpoint_x', 'midpoint_y', 'canvas_width', 'canvas_height')):
@@ -54,6 +66,10 @@ def add_region_labels(df, region_n=3):
             return 'unknown'
         cx = min(max(cx, 0.0), 0.9999)
         cy = min(max(cy, 0.0), 0.9999)
+        if region_mode == 'x-band':
+            return X_BAND_NAMES[int(cx * 3)]
+        if region_mode == 'y-band':
+            return Y_BAND_NAMES[int(cy * 3)]
         col = int(cx * region_n)
         rowi = int(cy * region_n)
         rid = rowi * region_n + col
@@ -64,12 +80,12 @@ def add_region_labels(df, region_n=3):
     return df
 
 
-def export_html(csv_path, out_html=None, region_n=3, dim=0):
+def export_html(csv_path, out_html=None, region_n=3, dim=0, include_histogram=True, region_mode='grid'):
     p = Path(csv_path)
     if not p.exists():
         raise FileNotFoundError(csv_path)
     df = pd.read_csv(p)
-    df = add_region_labels(df, region_n=region_n)
+    df = add_region_labels(df, region_n=region_n, region_mode=region_mode)
     # pick x and y columns for plotting (specified dim)
     gt_cols = [c for c in df.columns if c.startswith('gt_')]
     pred_cols = [c for c in df.columns if c.startswith('pred_')]
@@ -82,6 +98,8 @@ def export_html(csv_path, out_html=None, region_n=3, dim=0):
 
     # add all gt/pred/abs_err columns to hover
     hover_cols = ['poster_id','slot_idx','midpoint_x','midpoint_y'] if 'poster_id' in df.columns else []
+    if 'n_text_elements' in df.columns:
+        hover_cols.append('n_text_elements')
     hover_cols += [c for c in df.columns if c.startswith('gt_') or c.startswith('pred_') or c.startswith('abs_err_')]
 
     # If region column exists, map regions to fixed colors so same-region
@@ -90,10 +108,16 @@ def export_html(csv_path, out_html=None, region_n=3, dim=0):
     regions_ordered = None
     if 'region' in df.columns:
         unique_regions = list(df['region'].unique())
-        # ensure consistent ordering: prefer REGION_NAMES order first
-        regions_ordered = [r for r in REGION_NAMES if r in unique_regions] + [r for r in unique_regions if r not in REGION_NAMES]
+        if region_mode == 'x-band':
+            preferred_order = X_BAND_NAMES
+        elif region_mode == 'y-band':
+            preferred_order = Y_BAND_NAMES
+        else:
+            preferred_order = REGION_NAMES
+        # ensure consistent ordering: prefer known order first
+        regions_ordered = [r for r in preferred_order if r in unique_regions] + [r for r in unique_regions if r not in preferred_order]
         # build color map for regions: use REGION_COLORS when possible
-        color_discrete_map = {r: REGION_COLORS[r] for r in unique_regions if r in REGION_COLORS}
+        color_discrete_map = {r: ALL_REGION_COLORS[r] for r in unique_regions if r in ALL_REGION_COLORS}
 
     # build base scatter (with or without region color)
     if color_discrete_map:
@@ -101,60 +125,68 @@ def export_html(csv_path, out_html=None, region_n=3, dim=0):
                                  color='region',
                                  color_discrete_map=color_discrete_map,
                                  size='n_text_elements' if 'n_text_elements' in df.columns else None,
+                                 size_max=30,
                                  hover_data=hover_cols if hover_cols else None,
                                  title=p.name)
     else:
         scatter_fig = px.scatter(df, x=xcol, y=ycol,
                                  size='n_text_elements' if 'n_text_elements' in df.columns else None,
+                                 size_max=30,
                                  hover_data=hover_cols if hover_cols else None,
                                  title=p.name)
 
-    # create subplots: scatter on top, histogram of ground-truth below
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
-                        row_heights=[0.75, 0.25], vertical_spacing=0.05,
-                        subplot_titles=(p.name, 'GT distribution'))
-    # add scatter traces into top subplot
+    if include_histogram:
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                            row_heights=[0.75, 0.25], vertical_spacing=0.05,
+                            subplot_titles=(p.name, 'GT distribution'))
+    else:
+        fig = go.Figure()
+
     for trace in scatter_fig.data:
-        # ensure marker opacity is slightly reduced so lines are visible
-        if 'marker' in trace and isinstance(trace['marker'], dict):
-            trace['marker']['opacity'] = 0.8
+        # Preserve Plotly Express size scaling while adjusting opacity.
+        trace.update(marker_opacity=0.8)
+        if include_histogram:
+            fig.add_trace(trace, row=1, col=1)
         else:
-            trace['marker'] = dict(opacity=0.8)
-        fig.add_trace(trace, row=1, col=1)
-    # add per-region histograms in bottom subplot (stacked when multiple regions)
-    pal = px.colors.qualitative.Dark24
-    if 'region' in df.columns:
-        region_list = regions_ordered if regions_ordered is not None else sorted(list(df['region'].unique()))
-        added_any = False
-        for i, r in enumerate(region_list):
-            try:
-                vals = df.loc[df['region'] == r, xcol].to_numpy(dtype=float)
-            except Exception:
-                vals = []
-            if len(vals) == 0:
-                continue
-            added_any = True
-            color = REGION_COLORS.get(r, pal[i % len(pal)])
-            fig.add_trace(go.Histogram(x=vals, nbinsx=40, marker_color=color, name=r, opacity=0.75), row=2, col=1)
-        if added_any:
-            fig.update_layout(barmode='stack')
+            fig.add_trace(trace)
+
+    if include_histogram:
+        # Add per-region histograms in the lower subplot.
+        pal = px.colors.qualitative.Dark24
+        if 'region' in df.columns:
+            region_list = regions_ordered if regions_ordered is not None else sorted(list(df['region'].unique()))
+            added_any = False
+            for i, r in enumerate(region_list):
+                try:
+                    vals = df.loc[df['region'] == r, xcol].to_numpy(dtype=float)
+                except Exception:
+                    vals = []
+                if len(vals) == 0:
+                    continue
+                added_any = True
+                color = ALL_REGION_COLORS.get(r, pal[i % len(pal)])
+                fig.add_trace(go.Histogram(x=vals, nbinsx=40, marker_color=color, name=r, opacity=0.75), row=2, col=1)
+            if added_any:
+                fig.update_layout(barmode='stack')
+            else:
+                try:
+                    hist_vals = df[xcol].to_numpy(dtype=float)
+                except Exception:
+                    hist_vals = []
+                fig.add_trace(go.Histogram(x=hist_vals, nbinsx=40, marker_color='lightgray', showlegend=False), row=2, col=1)
         else:
-            # fallback single histogram if all regions empty
             try:
                 hist_vals = df[xcol].to_numpy(dtype=float)
             except Exception:
                 hist_vals = []
             fig.add_trace(go.Histogram(x=hist_vals, nbinsx=40, marker_color='lightgray', showlegend=False), row=2, col=1)
+
+        fig.update_xaxes(title_text=xcol, row=2, col=1)
+        fig.update_yaxes(title_text=ycol, row=1, col=1)
+        fig.update_yaxes(title_text='count', row=2, col=1)
     else:
-        try:
-            hist_vals = df[xcol].to_numpy(dtype=float)
-        except Exception:
-            hist_vals = []
-        fig.add_trace(go.Histogram(x=hist_vals, nbinsx=40, marker_color='lightgray', showlegend=False), row=2, col=1)
-    # axis labels
-    fig.update_xaxes(title_text=xcol, row=2, col=1)
-    fig.update_yaxes(title_text=ycol, row=1, col=1)
-    fig.update_yaxes(title_text='count', row=2, col=1)
+        fig.update_xaxes(title_text=xcol)
+        fig.update_yaxes(title_text=ycol)
     fig.update_layout(title=p.name, height=700)
 
     # add identity line (y=x) and regression overlays inside a numeric-safe block
@@ -207,7 +239,7 @@ def export_html(csv_path, out_html=None, region_n=3, dim=0):
                 ss_tot = float(((yv - np.nanmean(yv)) ** 2).sum())
                 r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float('nan')
                 # color for this region
-                color = REGION_COLORS.get(r, pal[i % len(pal)])
+                color = ALL_REGION_COLORS.get(r, pal[i % len(pal)])
                 name = f'{r} (n={n_sub} rmse={rmse:.3f} r2={r2:.3f})'
                 fig.add_trace(go.Scatter(x=xr, y=yr, mode='lines', name=name, legendgroup=r, line=dict(color=color, dash='dash', width=3)))
                 reg_metrics.append((r, n_sub, rmse, mae, r2))
@@ -233,12 +265,27 @@ def main(argv):
     p = argparse.ArgumentParser()
     p.add_argument('csvs', nargs='+')
     p.add_argument('--region-n', type=int, default=3)
+    p.add_argument(
+        '--region-mode',
+        choices=['grid', 'x-band', 'y-band', 'none'],
+        default='grid',
+        help='Color points by 3x3 grid, horizontal left/middle/right band, vertical upper/middle/lower band, or no region labels',
+    )
     p.add_argument('--dim', type=int, default=0, help='which gt/pred dim to plot (0-based)')
+    p.add_argument('--no-histogram', action='store_true', help='Export only the scatter plot')
     args = p.parse_args(argv[1:])
     for csv in args.csvs:
         p = Path(csv)
-        out = Path('evaluations') / (p.stem + f'.dim{args.dim}.html')
-        export_html(p, out_html=out, region_n=args.region_n, dim=args.dim)
+        mode_suffix = '' if args.region_mode == 'grid' else f'.{args.region_mode}'
+        out = Path('evaluations') / (p.stem + f'{mode_suffix}.dim{args.dim}.html')
+        export_html(
+            p,
+            out_html=out,
+            region_n=args.region_n,
+            dim=args.dim,
+            include_histogram=not args.no_histogram,
+            region_mode=args.region_mode,
+        )
     return 0
 
 

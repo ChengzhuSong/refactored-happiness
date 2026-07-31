@@ -10,19 +10,19 @@ env/
 *.pyc
 .ipynb_checkpoints/
 
-# Data / outputs / models
-evaluations/
+# Data / outputs / model artifacts
+data/
 rawdata/
+evaluations/
 checkpoints/
+outputs/
 wandb/
+*.log
+*.png
 *.ckpt
 *.pt
 *.pth
 *.h5
-*.log
-data/
-outputs/
-
 
 # OS
 .DS_Store
