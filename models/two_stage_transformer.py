@@ -17,20 +17,21 @@ expects those fields and provides a helper `slice_X_by_schema` to extract
 the attributes below.
 
 Inputs (per attribute):
- - image:  (B, S, img_dim)    e.g. img_dim=512 (CLIP image features)
+ - image:  (B, S, img_dim)    e.g. img_dim=512 (CLIP image features for non-text)
+ - text_render: optional (B, S, text_render_dim) specialized rendered-text features
  - text:   (B, S, text_dim)   e.g. text_dim=512 (CLIP text features)
  - pos:    (B, S, 2)          (left, top) normalized
  - size:   (B, S, 2)          (width, height) normalized
+ - aspect: optional (B, S, 1) derived visible width/height ratio signal
  - angle:  (B, S, 1)          normalized by 360
  - opacity:(B, S, 1)          clipped to [0,1]
  - font_idx:(B, S)            integer font ids (dense 0..K-1)
 
 Tokenization / Stage 1:
  - Each attribute is projected to an attribute token of dim `d_attr` via
-     dedicated Linear layers (image/text/pos/size/angle/opacity) and a
-     font Embedding + projection. Tokens are stacked in a fixed order
-     (img, text, pos, size, angle, opacity, font) producing shape
-     (B, S, N_attr=7, d_attr).
+     dedicated Linear layers and a font Embedding + projection. Tokens are
+     stacked in a fixed order (img, [text_render], text, pos, size, [aspect],
+     angle, opacity, font) producing shape (B, S, N_attr, d_attr).
  - A small attribute-level Transformer runs per-element on the N_attr
      tokens (flattening B*S -> batch dimension) and outputs tokens_out
      (B*S, N_attr, d_attr).
@@ -63,9 +64,11 @@ class AttributeTokenizer(nn.Module):
     def __init__(
         self,
         img_dim: int = 512,
+        text_render_dim: int = 0,
         txt_dim: int = 512,
         pos_dim: int = 2,
         size_dim: int = 2,
+        aspect_dim: int = 0,
         angle_dim: int = 1,
         opacity_dim: int = 1,
         font_emb_dim: int = 32,
@@ -73,10 +76,18 @@ class AttributeTokenizer(nn.Module):
         num_fonts: int = 1,
     ) -> None:
         super().__init__()
+        self.use_text_render = int(text_render_dim) > 0
+        self.text_render_dim = int(text_render_dim)
         self.img_proj = nn.Linear(img_dim, d_attr)
+        if self.use_text_render:
+            self.text_render_proj = nn.Linear(self.text_render_dim, d_attr)
         self.txt_proj = nn.Linear(txt_dim, d_attr)
         self.pos_proj = nn.Linear(pos_dim, d_attr)
         self.size_proj = nn.Linear(size_dim, d_attr)
+        self.use_aspect = int(aspect_dim) > 0
+        self.aspect_dim = int(aspect_dim)
+        if self.use_aspect:
+            self.aspect_proj = nn.Linear(self.aspect_dim, d_attr)
         self.angle_proj = nn.Linear(angle_dim, d_attr)
         self.opacity_proj = nn.Linear(opacity_dim, d_attr)
         # Per-attribute linear projectors: using separate projection matrices
@@ -90,8 +101,16 @@ class AttributeTokenizer(nn.Module):
         # so font tokens are brought into the same d_attr space as others.
 
         # small learned attribute type embeddings (to add to tokens)
-        self.register_buffer("attr_type_ids", torch.arange(7))
-        self.attr_type_emb = nn.Embedding(7, d_attr)
+        self.attr_names = ["image"]
+        if self.use_text_render:
+            self.attr_names.append("text_render")
+        self.attr_names += ["text", "pos", "size"]
+        if self.use_aspect:
+            self.attr_names.append("aspect")
+        self.attr_names += ["angle", "opacity", "font"]
+        n_attr = len(self.attr_names)
+        self.register_buffer("attr_type_ids", torch.arange(n_attr))
+        self.attr_type_emb = nn.Embedding(n_attr, d_attr)
         # Explicit attribute-type embeddings are added to each token
         # (similar to BERT token-type embeddings) to provide an
         # additional, explicit signal about which attribute a token
@@ -99,7 +118,7 @@ class AttributeTokenizer(nn.Module):
 
         # learned per-attribute mask tokens (one token per attribute type)
         # used to replace attribute tokens for intentionally masked slots
-        self.mask_token = nn.Parameter(torch.randn(7, d_attr) * 0.02)
+        self.mask_token = nn.Parameter(torch.randn(n_attr, d_attr) * 0.02)
 
         self.d_attr = d_attr
 
@@ -112,6 +131,8 @@ class AttributeTokenizer(nn.Module):
         angle: torch.Tensor,
         opacity: torch.Tensor,
         font_idx: torch.Tensor,
+        text_render: Optional[torch.Tensor] = None,
+        aspect: Optional[torch.Tensor] = None,
         slot_attr_mask: Optional[torch.Tensor] = None,
         slot_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -119,9 +140,11 @@ class AttributeTokenizer(nn.Module):
 
         Inputs shapes:
           img: (B, S, img_dim)
+          text_render: optional (B, S, text_render_dim)
           txt: (B, S, txt_dim)
           pos: (B, S, pos_dim)
           size: (B, S, size_dim)
+          aspect: optional (B, S, aspect_dim)
           angle: (B, S, 1)
           opacity: (B, S, 1)
           font_idx: (B, S) long
@@ -129,9 +152,19 @@ class AttributeTokenizer(nn.Module):
         B, S, _ = img.shape
         # project
         img_tok = self.img_proj(img)
+        text_render_tok = None
+        if self.use_text_render:
+            if text_render is None:
+                text_render = img.new_zeros(B, S, self.text_render_dim)
+            text_render_tok = self.text_render_proj(text_render)
         txt_tok = self.txt_proj(txt)
         pos_tok = self.pos_proj(pos)
         size_tok = self.size_proj(size)
+        aspect_tok = None
+        if self.use_aspect:
+            if aspect is None:
+                aspect = img.new_zeros(B, S, self.aspect_dim)
+            aspect_tok = self.aspect_proj(aspect)
         angle_tok = self.angle_proj(angle)
         opacity_tok = self.opacity_proj(opacity)
 
@@ -141,9 +174,14 @@ class AttributeTokenizer(nn.Module):
         font_tok = self.font_proj(f_emb)
 
         # stack tokens in a fixed order
-        tokens = torch.stack(
-            [img_tok, txt_tok, pos_tok, size_tok, angle_tok, opacity_tok, font_tok], dim=2
-        )
+        pieces = [img_tok]
+        if self.use_text_render:
+            pieces.append(text_render_tok)
+        pieces += [txt_tok, pos_tok, size_tok]
+        if self.use_aspect:
+            pieces.append(aspect_tok)
+        pieces += [angle_tok, opacity_tok, font_tok]
+        tokens = torch.stack(pieces, dim=2)
         # add attr-type embeddings
         # attr_type_emb has shape (7, d_attr) -> broadcast to (B,S,7,d_attr)
         atype = self.attr_type_emb(self.attr_type_ids.to(tokens.device))
@@ -231,9 +269,11 @@ class AttributeStage(nn.Module):
     def __init__(
         self,
         img_dim: int = 512,
+        text_render_dim: int = 0,
         txt_dim: int = 512,
         pos_dim: int = 2,
         size_dim: int = 2,
+        aspect_dim: int = 0,
         angle_dim: int = 1,
         opacity_dim: int = 1,
         num_fonts: int = 1,
@@ -245,9 +285,11 @@ class AttributeStage(nn.Module):
         super().__init__()
         self.tokenizer = AttributeTokenizer(
             img_dim=img_dim,
+            text_render_dim=text_render_dim,
             txt_dim=txt_dim,
             pos_dim=pos_dim,
             size_dim=size_dim,
+            aspect_dim=aspect_dim,
             angle_dim=angle_dim,
             opacity_dim=opacity_dim,
             font_emb_dim=font_emb_dim,
@@ -268,6 +310,8 @@ class AttributeStage(nn.Module):
         angle: torch.Tensor,
         opacity: torch.Tensor,
         font_idx: torch.Tensor,
+        text_render: Optional[torch.Tensor] = None,
+        aspect: Optional[torch.Tensor] = None,
         slot_attr_mask: Optional[torch.Tensor] = None,
         slot_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -277,7 +321,17 @@ class AttributeStage(nn.Module):
         """
         B, S, _ = img.shape
         tokens = self.tokenizer(
-            img, txt, pos, size, angle, opacity, font_idx, slot_attr_mask=slot_attr_mask, slot_mask=slot_mask
+            img,
+            txt,
+            pos,
+            size,
+            angle,
+            opacity,
+            font_idx,
+            text_render=text_render,
+            aspect=aspect,
+            slot_attr_mask=slot_attr_mask,
+            slot_mask=slot_mask,
         )
         # merge batch and slot dims to run transformer: (B*S, N_attr, d_attr)
         BS = B * S
@@ -348,7 +402,14 @@ class ElementStage(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
-    def forward(self, elem_emb: torch.Tensor, role_idx: Optional[torch.Tensor] = None, mask: Optional[torch.Tensor] = None, masked_attr_id: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        elem_emb: torch.Tensor,
+        role_idx: Optional[torch.Tensor] = None,
+        mask: Optional[torch.Tensor] = None,
+        masked_attr_id: Optional[torch.Tensor] = None,
+        masked_attr_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Forward pass.
 
         Args:
@@ -366,8 +427,26 @@ class ElementStage(nn.Module):
 
         x = elem_emb
 
-        # add masked-attribute embedding if provided (masked_attr_id: (B, S) long, 0=no attr)
-        if masked_attr_id is not None:
+        # Add masked-attribute embedding. `masked_attr_mask` supports multiple
+        # masked attributes on the same slot; `masked_attr_id` is retained for
+        # old single-attribute checkpoints/scripts.
+        if masked_attr_mask is not None:
+            if self.num_attributes <= 0:
+                raise RuntimeError('ElementStage was not constructed with num_attributes>0 but masked_attr_mask was provided')
+            mam = masked_attr_mask.to(device=device, dtype=torch.bool)
+            if mam.dim() != 3 or mam.shape[:2] != (B, S):
+                raise ValueError('masked_attr_mask must have shape (B, S, num_attributes)')
+            if mam.shape[2] != self.num_attributes:
+                raise ValueError(f'masked_attr_mask has {mam.shape[2]} attributes, expected {self.num_attributes}')
+            attr_ids = torch.arange(1, self.num_attributes + 1, device=device)
+            attr_emb = self.masked_attr_emb(attr_ids)
+            aemb = torch.einsum('bsn,nd->bsd', mam.float(), attr_emb)
+            no_mask = ~mam.any(dim=-1)
+            if no_mask.any():
+                no_mask_emb = self.masked_attr_emb(torch.zeros((), device=device, dtype=torch.long))
+                aemb = aemb + no_mask.unsqueeze(-1).float() * no_mask_emb.view(1, 1, -1)
+            x = x + aemb
+        elif masked_attr_id is not None:
             if self.num_attributes <= 0:
                 raise RuntimeError('ElementStage was not constructed with num_attributes>0 but masked_attr_id was provided')
             aid = masked_attr_id.clamp(min=0, max=self.num_attributes).to(device).long()
@@ -482,4 +561,3 @@ def find_poster_inputs(base_dir: str, prefer_splits=('test', 'validation', 'trai
         return (None, x, m, f, s)
 
     raise FileNotFoundError(f'No poster_inputs files found in {base_dir} (tried per-split and legacy names)')
-

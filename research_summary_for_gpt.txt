@@ -1,0 +1,653 @@
+Research Summary: Learning Poster Element Relationships With Masked Attribute Reconstruction
+
+Project Context
+===============
+
+This project studies relationships between elements in graphic poster layouts using the Crello dataset. A poster is represented as a set of visual/design elements. Each element has attributes such as rendered image features, text features, position, size, angle, opacity, font, and element type. The core research goal is not only to predict missing attributes, but to use the prediction task as a probe for understanding how poster elements and their attributes relate to each other.
+
+The main research question can be phrased as:
+
+    When one text element's attribute is hidden, what other elements and attributes help reconstruct it?
+
+Example questions:
+
+    - If a title's size is hidden, does the model look at other text elements?
+    - If a text element's position is hidden, does the model use nearby elements or layout structure?
+    - Can attention and ablation reveal contextual or functional relationships between poster elements?
+
+The project focuses especially on text elements, because text size and text placement are important design decisions.
+
+
+Dataset And Representation
+==========================
+
+The data is stored under:
+
+    data/crello/
+
+Important raw or processed files:
+
+    data/crello/crello_train_elements_per_image.csv
+    data/crello/crello_validation_elements_per_image.csv
+    data/crello/crello_test_elements_per_image.csv
+
+Model-ready textAE inputs:
+
+    data/crello/poster_input_train_textae_X.npy
+    data/crello/poster_input_train_textae_mask.npy
+    data/crello/poster_input_train_textae_font_idx.npy
+    data/crello/poster_input_train_textae_type_idx.npy
+    data/crello/poster_input_train_textae_schema.json
+
+Same pattern for validation_textae and test_textae.
+
+Each poster is represented as a fixed-size sequence:
+
+    shape: (num_posters, 64, feature_dim)
+
+Each poster has up to 64 element slots. The mask array indicates valid slots.
+
+The current textAE schema has these fields:
+
+    image:       512 dims
+    text_render: 128 dims
+    text:        512 dims
+    pos:         2 dims, [left, top], divided by 1000
+    size:        2 dims, [width, height], divided by 1000
+    angle:       1 dim
+    opacity:     1 dim
+
+font_idx is stored separately. In this project:
+
+    font_idx != 0 means the element is text
+    font_idx == 0 means the element is non-text
+
+The whole dataset has:
+
+    train posters:      18,943
+    validation posters: 1,781
+    test posters:       2,060
+    total posters:      22,784
+
+Average element count:
+
+    average elements per poster:      10.70
+    average text elements per poster: 4.26
+    average text elements among posters that have text: 4.30
+
+Canvas size varies a lot:
+
+    canvas width mean:  1001.5, std 531.8, range 160 to 3000
+    canvas height mean: 893.7,  std 566.5, range 90 to 2560
+    aspect ratio mean:  1.49,   std 1.13,  range 0.267 to 8.089
+
+Orientation distribution:
+
+    landscape: 54.9 percent
+    portrait:  32.3 percent
+    square:    12.8 percent
+
+Because canvas sizes vary significantly, position evaluation should often be canvas-normalized:
+
+    normalized_x = x * 1000 / canvas_width
+    normalized_y = y * 1000 / canvas_height
+
+
+Image And Text Encoding
+=======================
+
+Originally, rendered text images were encoded with CLIP image encoder. This caused problems because rendered text boxes can be long, thin, transparent, and aspect-ratio sensitive. CLIP preprocessing resizes/crops/pads to a fixed image size, which can lose aspect information or treat transparent regions in a way that is not ideal for text box geometry.
+
+The newer pipeline uses:
+
+    - CLIP image features for non-text image elements
+    - A specialized autoencoder latent for rendered text images
+
+The rendered-text autoencoder was trained to reconstruct text element images. Its bottleneck latent vector is 128-dimensional. This 128D vector is stored as the text_render feature. For text elements, the old image feature is zeroed when text_render exists, avoiding the assumption that CLIP image features and rendered-text AE features live in the same embedding space.
+
+Relevant scripts:
+
+    scripts/train_text_render_autoencoder.py
+    scripts/prepare_poster_inputs.py
+    scripts/encode_images_with_clip_letterbox.py
+
+The textAE model inputs include both:
+
+    image: CLIP image feature, mainly for non-text elements
+    text_render: AE latent feature for rendered text images
+
+
+Model Architecture
+==================
+
+The model is a two-stage transformer.
+
+Source file:
+
+    models/two_stage_transformer.py
+
+Stage 1: AttributeStage
+-----------------------
+
+Each element has multiple attribute tokens:
+
+    image token
+    text_render token
+    text token
+    pos token
+    size token
+    angle token
+    opacity token
+    font token
+
+Each attribute is projected into a shared attribute embedding dimension. Attribute-type embeddings are added so the model knows which token is which. If an attribute is masked, that attribute token is replaced with a learned mask token.
+
+An attribute-level transformer runs inside each element. This lets the model combine the element's own attributes, such as text content, rendered text appearance, font, position, and size. Then attention pooling compresses those attribute tokens into one element embedding.
+
+Stage 2: ElementStage
+---------------------
+
+The element embeddings for all slots in the poster go into an element-level transformer. This transformer models relationships between poster elements.
+
+The element-level transformer also receives:
+
+    - element type / role embedding
+    - slot index embedding
+    - masked-attribute embedding
+
+The masked-attribute embedding tells the model which attribute is missing for the target slot, for example "this slot is missing size" or "this slot is missing position".
+
+After the element-level transformer, a decoder predicts the masked attribute for the target element.
+
+
+Masked Attribute Training
+=========================
+
+The training idea is masked attribute reconstruction.
+
+For each training example:
+
+    1. Choose a poster.
+    2. Choose one text element as the target.
+    3. Hide one attribute of that target, such as size or position.
+    4. Feed the poster with the masked target attribute into the two-stage transformer.
+    5. Predict the hidden attribute.
+    6. Compute loss against the ground truth attribute.
+
+This lets the model learn contextual design relationships. For example, if the size of a title is hidden, the model may need to use text content, rendered-text embedding, font, other text elements, and the overall layout context.
+
+
+Balanced Sampling
+=================
+
+The last two main models use balanced text-slot sampling.
+
+Checkpoints:
+
+    checkpoints/textae_maskgatefont_size_both_balanced_smoothl1/best_epoch.pth
+    checkpoints/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/best_epoch.pth
+
+Balanced sampling changes which text target is chosen during training. It does not change the model architecture.
+
+Before training, the script builds a list of all possible text targets:
+
+    (poster_idx, slot_idx)
+
+Each target text element is assigned to a bucket based on:
+
+    1. Number of text elements on the poster:
+       1, 2, 3, 4-5, 6-10, 11+
+
+    2. Rank of this target text box by area:
+       largest, 2nd, 3rd, other
+
+    3. X anchor of its center:
+       left, center, right
+
+    4. Y anchor of its center:
+       upper, middle, lower
+
+Example:
+
+    A poster has 8 text elements.
+    The target is the largest text.
+    Its center is in the upper middle area.
+
+Bucket:
+
+    (6-10 texts, largest, center, upper)
+
+The sampler counts how many examples exist in each bucket. Each target receives weight:
+
+    weight = bucket_count ^ (-0.5)
+
+because the training used:
+
+    --balanced-sampling-strength 0.5
+
+This is inverse-square-root balancing, not full inverse-frequency balancing. It makes rare layout/text cases appear more often without letting rare cases dominate too much.
+
+During each epoch, it samples approximately one target per text-containing training poster:
+
+    18,752 target pairs per epoch
+
+from all possible training text targets:
+
+    80,579 possible text targets
+
+Sampling is with replacement.
+
+
+Current Main Models
+===================
+
+1. Size Prediction Model
+------------------------
+
+Checkpoint:
+
+    checkpoints/textae_maskgatefont_size_both_balanced_smoothl1/best_epoch.pth
+
+Task:
+
+    Predict both width and height of one masked text element.
+
+Training setup:
+
+    --mask-attrs size
+    --mask-size-dim both
+    --mask-gate-font
+    --target-mode balanced-text-slots
+    --balanced-sampling-strength 0.5
+    --regression-loss smoothl1
+    --smoothl1-beta 0.02
+    --size-output-activation softplus
+    --val-one-text-selection hash-random
+
+What the model sees for the target:
+
+    visible: text content, rendered-text AE feature, position, font, angle, opacity, other elements
+    hidden: width and height
+
+The softplus output activation ensures predicted width and height are positive.
+
+Test performance on all 8,840 test text elements:
+
+    width MAE:  0.0455
+    height MAE: 0.0143
+    average MAE: 0.0299
+    width R2:  0.868
+    height R2: 0.866
+    negative prediction rate: 0
+
+Coordinates are in the project's normalized-by-1000 representation.
+
+Important observation:
+
+    This is currently the best clean model for predicting both text width and height.
+    It is much better than previous full-size baselines.
+    It still tends to underpredict, especially width:
+
+        width bias:  -0.0169
+        height bias: -0.0045
+
+Height-only models perform better on height, but they are easier because ground-truth width is visible.
+
+Relevant evaluation folder:
+
+    evaluations/textae_maskgatefont_size_both_balanced_smoothl1/
+
+Important files:
+
+    eval_size_test_textae_maskgatefont_size_both_balanced_smoothl1_alltext.csv
+    eval_size_test_balanced_width_yy_kde.png
+    eval_size_test_balanced_height_yy_kde.png
+    rollout_size_test_all_text.jsonl
+    attention_test_all/
+
+
+2. Position Prediction Model
+----------------------------
+
+Checkpoint:
+
+    checkpoints/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/best_epoch.pth
+
+Task:
+
+    Predict the position of one masked text element.
+
+Training setup:
+
+    --mask-attrs pos
+    --mask-pos-dim both
+    --pos-target-transform center
+    --pos-target-normalization canvas
+    --mask-gate-font
+    --target-mode balanced-text-slots
+    --balanced-sampling-strength 0.5
+    --regression-loss smoothl1
+    --smoothl1-beta 0.02
+    --val-one-text-selection hash-random
+
+The model is trained to predict the center of the text box normalized by canvas width and canvas height. For evaluation and overlays, predictions are converted back to top-left position.
+
+What the model sees for the target:
+
+    visible: text content, rendered-text AE feature, size, font, angle, opacity, other elements
+    hidden: position
+
+Test performance on all 8,840 test text elements, in /1000 top-left units:
+
+    x / left MAE: 0.0798
+    y / top MAE:  0.0961
+    average MAE:  0.0880
+    mean center distance-like error: 0.1468
+
+Compared with the previous one-text-slot position model:
+
+    Balanced sampling reduced lower-right drift,
+    but it did not improve overall aggregate test error.
+
+Previous model:
+
+    x MAE: 0.0762
+    y MAE: 0.0961
+    avg MAE: 0.0861
+    lower-right shift rate: 41.2 percent
+
+Balanced model:
+
+    x MAE: 0.0798
+    y MAE: 0.0961
+    avg MAE: 0.0880
+    lower-right shift rate: 37.5 percent
+
+Interpretation:
+
+    Balanced sampling weakens the lower-right positional prior,
+    but the aggregate reconstruction accuracy is slightly worse.
+
+Relevant evaluation folder:
+
+    evaluations/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/
+
+Important files:
+
+    eval_pos_test_textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1_alltext.csv
+    eval_pos_test_balanced_left_canvasnorm_yy_kde.png
+    eval_pos_test_balanced_top_canvasnorm_yy_kde.png
+    rollout_pos_test_all_text.jsonl
+    attention_test_all/
+
+
+Evaluation Methods
+==================
+
+1. Accuracy Metrics
+-------------------
+
+The main numeric metrics include:
+
+    MAE
+    RMSE
+    median absolute error
+    relative MAE
+    R2
+    bias
+    negative prediction rate
+
+For size:
+
+    width and height are evaluated separately.
+
+For position:
+
+    x/left and y/top are evaluated separately.
+    Canvas-normalized plots are preferred because canvas sizes vary a lot.
+
+2. GT-vs-Prediction Plots
+-------------------------
+
+The project uses y-y scatter plots:
+
+    x-axis: ground truth
+    y-axis: prediction
+    diagonal y = x: perfect prediction
+
+KDE-colored scatter plots were generated for the last two balanced models.
+
+For size:
+
+    axes are width/height divided by 1000.
+
+For position:
+
+    canvas-normalized plots were generated:
+
+        x coordinate = left * 1000 / canvas_width
+        y coordinate = top  * 1000 / canvas_height
+
+3. Attention Rollout
+--------------------
+
+Attention rollout is used to visualize which elements the element-level transformer attends to when predicting the masked target attribute.
+
+For each test text target, an HTML overlay shows:
+
+    - Poster preview
+    - Ground-truth target box
+    - Predicted box
+    - Ranked table of top attention rollout source elements
+
+The project generated attention rollout for the whole test set for both balanced models:
+
+Size model:
+
+    evaluations/textae_maskgatefont_size_both_balanced_smoothl1/rollout_size_test_all_text.jsonl
+    evaluations/textae_maskgatefont_size_both_balanced_smoothl1/attention_test_all/
+
+Position model:
+
+    evaluations/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/rollout_pos_test_all_text.jsonl
+    evaluations/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/attention_test_all/
+
+There are 8,840 HTML files per model, one for each test text target.
+
+Attention rollout should be interpreted as contextual relationship:
+
+    "What did the model look at?"
+
+It is not the same as functional causal importance.
+
+4. Ablation
+-----------
+
+Ablation is used to measure functional importance:
+
+    Remove or zero a feature, rerun prediction, and measure how much prediction changes.
+
+Interpretation:
+
+    Attention rollout = contextual relationship
+    Ablation effect = functional relationship
+
+This distinction is important for the research goal.
+
+
+Important Findings So Far
+=========================
+
+1. Text-render autoencoder features improve size prediction.
+
+The autoencoder-based text_render embedding is better for predicting text box size than old CLIP-rendered text features.
+
+2. Size prediction is easier and currently more accurate than position prediction.
+
+The best size model has strong test performance:
+
+    average width/height MAE: 0.0299
+
+The best balanced position model is less accurate:
+
+    average x/y MAE: 0.0880
+
+Position is more ambiguous because a visually acceptable text position may not be exactly the ground-truth coordinate.
+
+3. Balanced sampling reduces some positional bias but does not necessarily improve overall error.
+
+For position prediction, balanced sampling reduced lower-right drift but slightly worsened aggregate MAE.
+
+4. Size model attention is more text-focused.
+
+In a random 50 test sample for the size-both balanced model, top-1 rollout source was text in 43/50 cases. This suggests text size prediction often relies on other text elements.
+
+5. Position attention is more mixed.
+
+For the position balanced model, top-1 rollout sources were roughly split between text and non-text elements. Position decisions may depend on both text layout and non-text visual structure.
+
+6. Dense posters and sparse posters behave differently.
+
+For position, dense posters have different error patterns from sparse posters. Some dense layouts with aligned menu-like text are difficult because the model may not fully understand grid alignment. Sparse posters sometimes show prior-like behavior, such as predicting slightly toward the lower-right or center.
+
+7. Width remains challenging for size prediction.
+
+The size model tends to underpredict width. Height prediction is more accurate.
+
+
+Research Framing
+================
+
+The project should be presented as:
+
+    A masked attribute reconstruction framework for probing poster layout relationships.
+
+Not only:
+
+    A regression model for predicting size or position.
+
+The prediction task is a probe. If the model predicts well enough, then attention rollout and ablation can be used to study which elements and attributes are related.
+
+Good explanation:
+
+    "I hide one attribute of a text element, such as its size or position. The model reconstructs it from the rest of the poster. If it succeeds, I inspect attention and ablation to understand which context elements were useful. This gives a way to study relationships between poster elements."
+
+Suggested presentation structure:
+
+    1. Research goal:
+       Understand relationships between poster elements and attributes.
+
+    2. Poster representation:
+       Poster = sequence of elements.
+       Element = image/text/position/size/font/etc.
+
+    3. Masked prediction task:
+       Hide size or position of one text element.
+       Predict the hidden attribute from context.
+
+    4. Model:
+       Attribute transformer inside each element.
+       Element transformer across poster elements.
+
+    5. Text-render embedding:
+       CLIP was not ideal for transparent text images.
+       Autoencoder latent is used for rendered text.
+
+    6. Balanced sampling:
+       Prevents the model from only practicing common layout cases.
+
+    7. Evaluation:
+       Accuracy metrics, KDE y-y plots, poster overlays, attention rollout, ablation.
+
+    8. Findings:
+       Size prediction works well.
+       Position is harder and more ambiguous.
+       Size attention is often text-focused.
+       Balanced sampling reduces positional bias but does not automatically improve aggregate error.
+
+
+Key Code Paths
+==============
+
+Training:
+
+    train.py
+
+Model:
+
+    models/two_stage_transformer.py
+    models/heads.py
+
+Poster input preparation:
+
+    scripts/prepare_poster_inputs.py
+
+Text render autoencoder:
+
+    scripts/train_text_render_autoencoder.py
+
+Attention rollout:
+
+    scripts/attention_rollout_ablate_maskedattr.py
+    scripts/visualize_rollout_poster.py
+
+Scatter and evaluation plots:
+
+    scripts/plot_scatter_eval.py
+    scripts/plotly_export.py
+
+Preview image aliases with poster ids:
+
+    scripts/link_preview_images_by_poster_id.py
+
+
+Useful Output Files
+===================
+
+Dataset summaries:
+
+    evaluations/dataset_element_count_summary.csv
+    evaluations/canvas_size_summary.csv
+    evaluations/canvas_size_top_values.csv
+    evaluations/canvas_orientation_summary.csv
+
+Mapping rollout poster_idx to actual preview images:
+
+    evaluations/test_textae_poster_idx_to_preview.csv
+
+Size model outputs:
+
+    evaluations/textae_maskgatefont_size_both_balanced_smoothl1/
+
+Position model outputs:
+
+    evaluations/textae_maskgatefont_pos_center_canvasnorm_balanced_smoothl1/
+
+
+Caveats And Open Questions
+==========================
+
+1. Attention is not causality.
+
+Attention rollout shows what the model attends to, but ablation is needed to estimate functional effect.
+
+2. Position labels may be ambiguous.
+
+A different position from the ground truth can still be visually acceptable, especially for sparse posters or title placement. Coordinate regression may penalize acceptable alternatives.
+
+3. Accuracy matters for interpretability.
+
+If reconstruction is poor, attention and ablation become less trustworthy. This is why improving model performance matters before making strong relationship claims.
+
+4. Canvas normalization matters.
+
+For position, using canvas-normalized evaluation is more meaningful than raw /1000 coordinates because posters have very different canvas sizes.
+
+5. Size and position relationships may be different.
+
+Size prediction seems to depend more strongly on other text elements. Position prediction may depend on both text and non-text elements, plus global visual layout.
+
+6. Balanced sampling is a training distribution intervention.
+
+It changes which examples are emphasized. It should be discussed as a way to reduce dataset prior dominance, not as a direct model architecture improvement.
+

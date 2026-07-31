@@ -2,6 +2,7 @@
 """Create a one-poster HTML overlay for attention rollout records."""
 import argparse
 import base64
+from collections import Counter
 import csv
 import html
 import json
@@ -20,6 +21,12 @@ def parse_args():
     p.add_argument("--poster-id", default=None)
     p.add_argument("--record-index", type=int, default=0)
     p.add_argument("--all", action="store_true", help="Write one HTML per rollout record")
+    p.add_argument(
+        "--filename-prefix",
+        choices=["poster-idx", "preview"],
+        default="poster-idx",
+        help="Prefix per-record HTML filenames with rollout poster_idx or the source preview image stem",
+    )
     return p.parse_args()
 
 
@@ -133,6 +140,15 @@ def safe_filename_part(value):
     return "".join(keep).strip("_") or "unknown"
 
 
+def preview_filename_stem(rows):
+    if not rows:
+        return ""
+    preview = rows[0].get("preview") or ""
+    if not preview:
+        return ""
+    return safe_filename_part(Path(preview).stem)
+
+
 def data_uri(path):
     if not path or not os.path.exists(path):
         return ""
@@ -219,10 +235,23 @@ def render_html(record, rows, base_dir):
         )
 
     predicted_box = ""
+    mask_attr = str(record.get("mask_attr", "size"))
     pred = record.get("pred")
-    if isinstance(pred, list) and len(pred) >= 2:
-        pred_w = max(0.0, float(pred[0]) * 1000.0)
-        pred_h = max(0.0, float(pred[1]) * 1000.0)
+    pred_display = record.get("pred_display")
+    pred_for_box = pred_display if isinstance(pred_display, list) else pred
+    if mask_attr == "pos" and isinstance(pred_for_box, list) and len(pred_for_box) >= 2:
+        pred_left = float(pred_for_box[0]) * 1000.0
+        pred_top = float(pred_for_box[1]) * 1000.0
+        predicted_box = f"""
+            <div class="box predicted-box"
+                 style="left:{pct(pred_left, canvas_w)}; top:{pct(pred_top, canvas_h)};
+                        width:{pct(target_box['width'], canvas_w)}; height:{pct(target_box['height'], canvas_h)};">
+              <span>pred</span>
+            </div>
+        """
+    elif isinstance(pred_for_box, list) and len(pred_for_box) >= 2:
+        pred_w = max(0.0, float(pred_for_box[0]) * 1000.0)
+        pred_h = max(0.0, float(pred_for_box[1]) * 1000.0)
         predicted_box = f"""
             <div class="box predicted-box"
                  style="left:{pct(target_box['left'], canvas_w)}; top:{pct(target_box['top'], canvas_h)};
@@ -254,13 +283,36 @@ def render_html(record, rows, base_dir):
             )
 
     target_text = text_snippet(target, max_len=180)
-    if isinstance(pred, list) and len(pred) >= 2:
+    if mask_attr == "pos" and isinstance(pred_for_box, list) and len(pred_for_box) >= 2:
+        pred_bbox_text = (
+            f"{float(pred_for_box[0]) * 1000.0:.1f}, {float(pred_for_box[1]) * 1000.0:.1f}, "
+            f"{target_box['width']:.1f}, {target_box['height']:.1f}"
+        )
+    elif isinstance(pred_for_box, list) and len(pred_for_box) >= 2:
         pred_bbox_text = (
             f"{target_box['left']:.1f}, {target_box['top']:.1f}, "
-            f"{float(pred[0]) * 1000.0:.1f}, {float(pred[1]) * 1000.0:.1f}"
+            f"{float(pred_for_box[0]) * 1000.0:.1f}, {float(pred_for_box[1]) * 1000.0:.1f}"
         )
     else:
         pred_bbox_text = "-"
+    prediction_note = ""
+    if record.get("mask_size_dim") in {"width", "height"}:
+        dim = str(record.get("mask_size_dim"))
+        visible = ", ".join(str(v) for v in record.get("size_visible_dims", [])) or "other size dimension"
+        prediction_note = (
+            f"<br><span class=\"muted\">{html.escape(visible)} given; "
+            f"{html.escape(dim)} predicted.</span>"
+        )
+    if record.get("mask_pos_dim") in {"left", "top"}:
+        dim = str(record.get("mask_pos_dim"))
+        visible = ", ".join(str(v) for v in record.get("pos_visible_dims", [])) or "other position dimension"
+        prediction_note = (
+            f"<br><span class=\"muted\">{html.escape(visible)} given; "
+            f"{html.escape(dim)} predicted.</span>"
+        )
+    attr_label = "Position" if mask_attr == "pos" else "Size"
+    if mask_attr not in {"pos", "size"}:
+        attr_label = mask_attr.title()
     title = f"Rollout Overlay - {poster_id}"
     image_markup = (
         f'<img class="poster-img" src="{preview_uri}" alt="poster preview">'
@@ -441,8 +493,8 @@ def render_html(record, rows, base_dir):
     <section class="summary">
       <div class="metric"><b>Poster</b>{html.escape(poster_id)}</div>
       <div class="metric"><b>Masked Slot</b>{masked_slot} ({html.escape(element_kind(target))})</div>
-      <div class="metric"><b>GT Size</b>{html.escape(fmt_vec(record.get("gt")))} normalized</div>
-      <div class="metric"><b>Pred Size</b>{html.escape(fmt_vec(record.get("pred")))} normalized</div>
+      <div class="metric"><b>GT {html.escape(attr_label)}</b>{html.escape(fmt_vec(record.get("gt")))} normalized</div>
+      <div class="metric"><b>Pred {html.escape(attr_label)}</b>{html.escape(fmt_vec(pred_for_box))} normalized</div>
     </section>
     <section class="layout">
       <div class="panel">
@@ -452,8 +504,8 @@ def render_html(record, rows, base_dir):
           {predicted_box}
         </div>
         <div class="legend">
-          <span><span class="swatch" style="border-color:#d62728;background:rgba(214,39,40,.14)"></span>masked text size target</span>
-          <span><span class="swatch" style="border-color:#f97316;border-style:dashed;background:rgba(249,115,22,.08)"></span>predicted size</span>
+          <span><span class="swatch" style="border-color:#d62728;background:rgba(214,39,40,.14)"></span>masked text {html.escape(mask_attr)} target</span>
+          <span><span class="swatch" style="border-color:#f97316;border-style:dashed;background:rgba(249,115,22,.08)"></span>predicted {html.escape(mask_attr)}</span>
           <span><span class="swatch" style="border-color:#1f77b4;background:rgba(31,119,180,.22)"></span>top rollout source</span>
           <span><span class="swatch" style="border-color:rgba(15,118,110,.65)"></span>text element</span>
         </div>
@@ -465,6 +517,7 @@ def render_html(record, rows, base_dir):
           <b>BBox</b> <code>{target_box['left']:.1f}, {target_box['top']:.1f}, {target_box['width']:.1f}, {target_box['height']:.1f}</code>
           <br><b>Pred bbox</b> <code>{html.escape(pred_bbox_text)}</code>
           <br><b>Abs error</b> {html.escape(fmt_vec(record.get("abs_err")))}
+          {prediction_note}
         </div>
         <table>
           <thead>
@@ -496,6 +549,7 @@ def main():
             rec for rec in load_rollout_records(args.rollout)
             if rec.get("poster_id") and rec.get("is_text", True)
         ]
+        records_per_poster = Counter(str(rec.get("poster_id")) for rec in records)
         grouped = load_elements_many(args.elements_csv, [rec.get("poster_id") for rec in records])
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -508,7 +562,13 @@ def main():
                 skipped += 1
                 continue
             poster_idx = int(rec.get("poster_idx", written))
-            out = out_dir / f"{poster_idx}_{safe_filename_part(poster_id)}.html"
+            prefix = str(poster_idx)
+            if args.filename_prefix == "preview":
+                prefix = preview_filename_stem(rows) or f"poster_{poster_idx}"
+            suffix = ""
+            if records_per_poster[poster_id] > 1:
+                suffix = f"_slot{int(rec.get('slot', 0))}"
+            out = out_dir / f"{prefix}_{safe_filename_part(poster_id)}{suffix}.html"
             out.write_text(render_html(rec, rows, args.base_dir), encoding="utf-8")
             written += 1
         print(f"Wrote {written} HTML files to {out_dir}")

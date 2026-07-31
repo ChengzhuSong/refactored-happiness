@@ -24,7 +24,6 @@ sys.path.insert(0, str(ROOT))
 try:
     import numpy as np
     import torch
-    import torch.nn as nn
 except Exception as e:
     print('Missing dependency for plotting:', e)
     print('Run this in the environment used for training (conda activate test)')
@@ -36,7 +35,156 @@ except Exception:
     print('matplotlib is required for plotting. Install it in your env: pip install matplotlib')
     sys.exit(1)
 
+from models.heads import (
+    apply_size_output_activation,
+    load_decoder_state,
+    make_decoder,
+    size_output_config_from_checkpoint,
+)
 from models.two_stage_transformer import AttributeStage, ElementStage
+
+
+def normalize_poster_id(value):
+    if value is None:
+        return ''
+    value = str(value)
+    for ch in ('"', "'", '(', ')', ','):
+        value = value.replace(ch, '')
+    return value.strip()
+
+
+def load_poster_ids(index_path):
+    poster_ids = []
+    if not os.path.exists(index_path):
+        return poster_ids
+    with open(index_path, newline='', encoding='utf-8') as f:
+        reader = csv.reader(f)
+        try:
+            next(reader)
+        except StopIteration:
+            return poster_ids
+        for row in reader:
+            poster_ids.append(normalize_poster_id(row[0]) if row else '')
+    return poster_ids
+
+
+def source_split_name(split):
+    if not split:
+        return None
+    return split.split('_', 1)[0]
+
+
+def load_canvas_sizes(base_dir, split, expected_count, coord_scale=1000.0):
+    if not split:
+        raise ValueError('Canvas-normalized position evaluation requires a named --split')
+    index_path = os.path.join(base_dir, f'poster_input_{split}_index.csv')
+    if not os.path.exists(index_path):
+        raise FileNotFoundError(f'Canvas-normalized position evaluation requires poster index file: {index_path}')
+    poster_ids = load_poster_ids(index_path)
+    if len(poster_ids) != expected_count:
+        raise ValueError(
+            f'Poster index count mismatch for {split}: {len(poster_ids)} ids vs {expected_count} inputs'
+        )
+    csv_path = os.path.join(base_dir, f'crello_{source_split_name(split)}.csv')
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f'Canvas-normalized position evaluation requires poster metadata file: {csv_path}')
+    canvas_by_id = {}
+    with open(csv_path, newline='', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            pid = normalize_poster_id(row.get('id') or row.get('poster_id'))
+            if not pid:
+                continue
+            try:
+                canvas_by_id[pid] = (
+                    float(row['canvas_width']) / float(coord_scale),
+                    float(row['canvas_height']) / float(coord_scale),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+    missing = [pid for pid in poster_ids if pid not in canvas_by_id]
+    if missing:
+        preview = ', '.join(missing[:5])
+        raise ValueError(f'Missing canvas sizes for {len(missing)} posters in {split}; first: {preview}')
+    return np.asarray([canvas_by_id[pid] for pid in poster_ids], dtype=np.float32)
+
+
+def compute_aspect_ratio(size, transform='log', eps=1e-6):
+    width = size[..., 0:1].clamp_min(eps)
+    height = size[..., 1:2].clamp_min(eps)
+    ratio = width / height
+    if transform == 'raw':
+        return ratio
+    if transform != 'log':
+        raise ValueError(f'Unknown aspect-ratio transform: {transform}')
+    return torch.log(ratio)
+
+
+def convert_pos_prediction_for_display(
+    pred_vec,
+    size_vec,
+    pos_dim_index,
+    transform,
+    normalization='fixed',
+    canvas_size_vec=None,
+    eps=1e-9,
+):
+    pred_vec = pred_vec.copy()
+    if pos_dim_index is None:
+        coord_pred = pred_vec.copy()
+    else:
+        coord_pred = float(pred_vec[pos_dim_index])
+    if normalization == 'canvas':
+        if canvas_size_vec is None:
+            raise ValueError('Canvas-normalized position prediction requires canvas_size_vec')
+        if pos_dim_index is None:
+            coord_pred = coord_pred * np.maximum(canvas_size_vec, eps)
+        else:
+            coord_pred *= max(float(canvas_size_vec[pos_dim_index]), eps)
+    elif normalization != 'fixed':
+        raise ValueError(f'Unknown position target normalization: {normalization}')
+
+    if transform == 'coordinate':
+        if normalization == 'fixed':
+            return pred_vec
+        if pos_dim_index is None:
+            pred_vec = coord_pred
+        else:
+            pred_vec[pos_dim_index] = coord_pred
+        return pred_vec
+    if transform == 'center':
+        if pos_dim_index is not None:
+            raise ValueError('center position transform expects full position prediction')
+        pred_vec = coord_pred - 0.5 * size_vec
+        return pred_vec
+    if transform == 'vertical-center':
+        if pos_dim_index != 1:
+            raise ValueError('vertical-center position transform expects top prediction')
+        pred_vec[pos_dim_index] = coord_pred - 0.5 * size_vec[1]
+        return pred_vec
+    raise ValueError(f'Unknown position target transform: {transform}')
+
+
+def parse_context_mask_attrs(value, ckpt_args, mask_attr, tokenizer_order):
+    if value == 'auto':
+        raw = ckpt_args.get('mask_attrs')
+        if isinstance(raw, str) and raw not in ('random', 'all'):
+            attrs = [part.strip() for part in raw.split(',') if part.strip()]
+            attrs = [name for name in attrs if name in tokenizer_order and name != 'aspect']
+            if mask_attr in attrs:
+                return attrs
+        return [mask_attr]
+    attrs = [part.strip() for part in value.split(',') if part.strip()]
+    if not attrs:
+        return [mask_attr]
+    for name in attrs:
+        if name == 'aspect':
+            raise ValueError('aspect is a visible condition token and cannot be context-masked')
+        if name not in tokenizer_order:
+            raise ValueError(f'Unknown context mask attr {name!r}; valid: {tokenizer_order}')
+    if mask_attr not in attrs:
+        attrs.append(mask_attr)
+    return attrs
 
 
 def parse_args():
@@ -46,11 +194,41 @@ def parse_args():
     p.add_argument('--base-dir', default='data/crello')
     p.add_argument('--mask-count', type=int, default=1)
     p.add_argument('--mask-attr', type=str, default='size')
+    p.add_argument(
+        '--mask-size-dim',
+        choices=['auto', 'both', 'width', 'height'],
+        default='auto',
+        help='For size models, optionally mask only one size dimension; auto reads the checkpoint args/task metadata',
+    )
+    p.add_argument(
+        '--size-mask-value',
+        type=float,
+        default=None,
+        help='Sentinel for partial size masking; default reads checkpoint args or uses -1.0',
+    )
+    p.add_argument(
+        '--mask-pos-dim',
+        choices=['auto', 'both', 'left', 'top'],
+        default='auto',
+        help='For position models, optionally mask only one position dimension; auto reads the checkpoint args/task metadata',
+    )
+    p.add_argument(
+        '--pos-mask-value',
+        type=float,
+        default=None,
+        help='Sentinel for partial position masking; default reads checkpoint args or uses -1.0',
+    )
     p.add_argument('--seed', type=int, default=123)
     p.add_argument('--batch-size', type=int, default=64)
     p.add_argument('--device', default='cpu')
     p.add_argument('--out-file', default='eval_scatter.png')
     p.add_argument('--mask-gate-font', action='store_true', help='Gate masking for font-linked attributes (e.g. size) to slots where FONT != 0')
+    p.add_argument(
+        '--context-mask-attrs',
+        default='auto',
+        help='Comma-separated attributes to hide for the sampled target slot; auto uses checkpoint --mask-attrs when possible',
+    )
+    p.add_argument('--all-text-targets', action='store_true', help='Evaluate every text slot separately, keeping all other slots visible')
     p.add_argument('--plain-out-file', default=None, help='Optional path to save a plain scatter (no metrics)')
     p.add_argument('--save-csv', default=None, help='Path to save GT/Pred CSV (optional)')
     p.add_argument('--max-points', type=int, default=5000, help='Maximum number of points to plot')
@@ -64,6 +242,60 @@ def main():
 
     ckpt = torch.load(args.model_ckpt, map_location='cpu')
     tokenizer_order = ckpt.get('tokenizer_order', ['image','text','pos','size','angle','opacity','font'])
+    ckpt_args = ckpt.get('args') or {}
+    ckpt_task = ckpt.get('task') or {}
+    if args.mask_size_dim == 'auto':
+        mask_size_dim = ckpt_args.get('mask_size_dim') or ckpt_task.get('size_mask_dim') or 'both'
+    else:
+        mask_size_dim = args.mask_size_dim
+    if mask_size_dim not in ('both', 'width', 'height'):
+        mask_size_dim = 'both'
+    size_mask_value = (
+        args.size_mask_value
+        if args.size_mask_value is not None
+        else ckpt_args.get('size_mask_value', ckpt_task.get('size_mask_value', -1.0))
+    )
+    partial_size_mask = mask_size_dim != 'both'
+    size_dim_index = {'width': 0, 'height': 1}.get(mask_size_dim)
+    if args.mask_pos_dim == 'auto':
+        mask_pos_dim = ckpt_args.get('mask_pos_dim') or ckpt_task.get('pos_mask_dim') or 'both'
+    else:
+        mask_pos_dim = args.mask_pos_dim
+    if mask_pos_dim not in ('both', 'left', 'top'):
+        mask_pos_dim = 'both'
+    pos_mask_value = (
+        args.pos_mask_value
+        if args.pos_mask_value is not None
+        else ckpt_args.get('pos_mask_value', ckpt_task.get('pos_mask_value', -1.0))
+    )
+    partial_pos_mask = mask_pos_dim != 'both'
+    pos_dim_index = {'left': 0, 'top': 1}.get(mask_pos_dim)
+    pos_target_transform = (
+        ckpt_args.get('pos_target_transform')
+        or ckpt_task.get('pos_target_transform')
+        or 'coordinate'
+    )
+    if pos_target_transform not in ('coordinate', 'vertical-center', 'center'):
+        pos_target_transform = 'coordinate'
+    pos_target_normalization = (
+        ckpt_args.get('pos_target_normalization')
+        or ckpt_task.get('pos_target_normalization')
+        or 'fixed'
+    )
+    if pos_target_normalization not in ('fixed', 'canvas'):
+        pos_target_normalization = 'fixed'
+    if partial_size_mask and partial_pos_mask:
+        raise ValueError('Use only one partial-mask mode at a time: --mask-size-dim or --mask-pos-dim')
+    use_aspect_ratio = bool(ckpt_args.get('use_aspect_ratio') or 'aspect' in tokenizer_order)
+    aspect_ratio_transform = ckpt_args.get('aspect_ratio_transform') or ckpt_task.get('aspect_ratio_transform') or 'log'
+    context_mask_attrs = parse_context_mask_attrs(
+        args.context_mask_attrs,
+        ckpt_args,
+        args.mask_attr,
+        tokenizer_order,
+    )
+    mask_gate_font = bool(args.mask_gate_font or ckpt_args.get('mask_gate_font'))
+    size_output_config = size_output_config_from_checkpoint(ckpt)
 
     # data paths
     prefix = f"poster_input_{args.split}"
@@ -82,6 +314,15 @@ def main():
         schema = json.load(f)
     fields = {f['name']: f for f in schema['fields']}
     S = X_all.shape[1]
+    canvas_sizes_all = None
+    if pos_target_normalization == 'canvas':
+        coord_scale = float(ckpt_args.get('coord_scale') or ckpt_task.get('coord_scale') or 1000.0)
+        canvas_sizes_all = load_canvas_sizes(
+            base,
+            args.split,
+            X_all.shape[0],
+            coord_scale=coord_scale,
+        )
 
     # model components (dims match training defaults)
     d_attr = 128
@@ -94,8 +335,16 @@ def main():
         except Exception:
             pass
     num_roles = schema.get('type', {}).get('num_types', int(TYPE_all.max() + 1))
-    attr_stage = AttributeStage(img_dim=schema['fields'][0]['dim'], txt_dim=fields['text']['dim'], d_attr=d_attr, D_elem=D_elem, num_fonts=num_fonts)
-    elem_stage = ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=S, num_attributes=len(schema['fields']) + 1)
+    attr_stage = AttributeStage(
+        img_dim=fields['image']['dim'],
+        text_render_dim=fields.get('text_render', {}).get('dim', 0),
+        txt_dim=fields['text']['dim'],
+        aspect_dim=1 if use_aspect_ratio else 0,
+        d_attr=d_attr,
+        D_elem=D_elem,
+        num_fonts=num_fonts,
+    )
+    elem_stage = ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=S, num_attributes=len(tokenizer_order))
 
     attr_stage.load_state_dict(ckpt['attr_stage'])
     elem_stage.load_state_dict(ckpt['elem_stage'])
@@ -106,13 +355,15 @@ def main():
     name = args.mask_attr
     if name not in fields:
         raise ValueError(f"Unknown attribute '{name}' in schema")
+    if partial_size_mask and name != 'size':
+        raise ValueError('--mask-size-dim width/height only applies when --mask-attr size')
+    if partial_pos_mask and name != 'pos':
+        raise ValueError('--mask-pos-dim left/top only applies when --mask-attr pos')
     cont_dim = fields[name]['dim']
-    decoder = nn.Linear(D_elem, cont_dim)
-    if 'decoders' in ckpt and name in ckpt['decoders']:
-        try:
-            decoder.load_state_dict(ckpt['decoders'][name])
-        except Exception:
-            pass
+    decoder = make_decoder(D_elem, cont_dim)
+    if 'decoders' not in ckpt or name not in ckpt['decoders']:
+        raise KeyError(f"Checkpoint has no decoder for attribute '{name}'")
+    load_decoder_state(decoder, ckpt['decoders'][name])
     decoder.to(device).eval()
 
     N = X_all.shape[0]
@@ -122,14 +373,35 @@ def main():
     pred_list = []
     meta_list = []
 
-    for i in range(0, N, bs):
-        batch_idx = list(range(i, min(i+bs, N)))
+    target_pairs = None
+    if args.all_text_targets:
+        if name not in ('pos', 'size'):
+            raise ValueError('--all-text-targets currently supports --mask-attr pos or size')
+        target_pairs = np.argwhere((np.asarray(M_all) == 1) & (np.asarray(FONT_all) != 0))
+        iteration_count = len(target_pairs)
+        print(f'Evaluating all {iteration_count} text targets separately')
+    else:
+        iteration_count = N
+
+    for i in range(0, iteration_count, bs):
+        explicit_target_slots = None
+        if target_pairs is not None:
+            pair_batch = target_pairs[i : i + bs]
+            batch_idx = pair_batch[:, 0].astype(int).tolist()
+            explicit_target_slots = pair_batch[:, 1].astype(int)
+        else:
+            batch_idx = list(range(i, min(i+bs, N)))
         Xb = torch.from_numpy(np.array(X_all[batch_idx])).float().to(device)
         MASKb = torch.from_numpy(np.array(M_all[batch_idx])).to(device)
         FONTb = torch.from_numpy(np.array(FONT_all[batch_idx])).long().to(device)
         TYPEb = torch.from_numpy(np.array(TYPE_all[batch_idx])).long().to(device)
 
         img = Xb[:, :, fields['image']['offset'][0] : fields['image']['offset'][1]]
+        text_render = (
+            Xb[:, :, fields['text_render']['offset'][0] : fields['text_render']['offset'][1]]
+            if 'text_render' in fields
+            else None
+        )
         text = Xb[:, :, fields['text']['offset'][0] : fields['text']['offset'][1]]
         pos = Xb[:, :, fields['pos']['offset'][0] : fields['pos']['offset'][1]]
         size = Xb[:, :, fields['size']['offset'][0] : fields['size']['offset'][1]]
@@ -139,7 +411,7 @@ def main():
         valid_mask = (MASKb == 1)
         if name in ('text', 'font'):
             present_mask = (FONTb != 0)
-        elif args.mask_gate_font and name == 'size':
+        elif mask_gate_font and name in ('pos', 'size'):
             present_mask = (FONTb != 0)
         else:
             present_mask = torch.ones_like(valid_mask)
@@ -147,28 +419,89 @@ def main():
         # exact-K sampling
         k = int(args.mask_count)
         sampled = torch.zeros((len(batch_idx), S), dtype=torch.bool, device=device)
-        for mbi in range(len(batch_idx)):
-            valid_idxs = torch.nonzero(valid_mask[mbi] & present_mask[mbi], as_tuple=False).view(-1)
-            n_valid = valid_idxs.numel()
-            if n_valid == 0:
-                continue
-            choose_k = min(k, int(n_valid))
-            g = torch.Generator(device=device)
-            g.manual_seed(int(args.seed) + i + mbi)
-            perm = torch.randperm(n_valid, generator=g, device=device)
-            sel = valid_idxs[perm[:choose_k]]
-            sampled[mbi, sel] = True
+        if explicit_target_slots is not None:
+            sampled[
+                torch.arange(len(batch_idx), device=device),
+                torch.as_tensor(explicit_target_slots, device=device),
+            ] = True
+        else:
+            for mbi in range(len(batch_idx)):
+                valid_idxs = torch.nonzero(valid_mask[mbi] & present_mask[mbi], as_tuple=False).view(-1)
+                n_valid = valid_idxs.numel()
+                if n_valid == 0:
+                    continue
+                choose_k = min(k, int(n_valid))
+                g = torch.Generator(device=device)
+                g.manual_seed(int(args.seed) + i + mbi)
+                perm = torch.randperm(n_valid, generator=g, device=device)
+                sel = valid_idxs[perm[:choose_k]]
+                sampled[mbi, sel] = True
 
-        tok_idx = tokenizer_order.index(name)
         slot_attr_mask = torch.zeros((len(batch_idx), S, len(tokenizer_order)), dtype=torch.bool, device=device)
         masked_attr_id = torch.zeros((len(batch_idx), S), dtype=torch.long, device=device)
-        slot_attr_mask[:, :, tok_idx] = sampled
-        masked_attr_id[sampled] = tok_idx + 1
+        for attr_name in context_mask_attrs:
+            tok_idx = tokenizer_order.index(attr_name)
+            if not (
+                (partial_size_mask and attr_name == 'size')
+                or (partial_pos_mask and attr_name == 'pos')
+            ):
+                slot_attr_mask[:, :, tok_idx] = sampled
+            masked_attr_id[sampled] = tok_idx + 1
+        input_mask = valid_mask.clone()
+        input_mask[sampled] = 0
+
+        pos_input = pos
+        size_input = size
+        elem_mask_attr_mask = slot_attr_mask
+        if partial_pos_mask and name == 'pos':
+            elem_mask_attr_mask = slot_attr_mask.clone()
+            pos_input = pos.clone()
+            elem_mask_attr_mask[:, :, tokenizer_order.index('pos')] |= sampled
+            selected_dim = pos_input[:, :, pos_dim_index]
+            pos_input[:, :, pos_dim_index] = torch.where(
+                sampled,
+                torch.full_like(selected_dim, float(pos_mask_value)),
+                selected_dim,
+            )
+        if partial_size_mask and name == 'size':
+            elem_mask_attr_mask = slot_attr_mask.clone()
+            size_input = size.clone()
+            elem_mask_attr_mask[:, :, tokenizer_order.index('size')] |= sampled
+            selected_dim = size_input[:, :, size_dim_index]
+            size_input[:, :, size_dim_index] = torch.where(
+                sampled,
+                torch.full_like(selected_dim, float(size_mask_value)),
+                selected_dim,
+            )
+        aspect = (
+            compute_aspect_ratio(size, aspect_ratio_transform)
+            if use_aspect_ratio
+            else None
+        )
 
         with torch.no_grad():
-            elem_emb = attr_stage(img, text, pos, size, angle, opacity, FONTb, slot_attr_mask=slot_attr_mask)
-            ctx = elem_stage(elem_emb, role_idx=TYPEb, mask=valid_mask, masked_attr_id=masked_attr_id)
+            elem_emb = attr_stage(
+                img,
+                text,
+                pos_input,
+                size_input,
+                angle,
+                opacity,
+                FONTb,
+                text_render=text_render,
+                aspect=aspect,
+                slot_attr_mask=slot_attr_mask,
+            )
+            ctx = elem_stage(
+                elem_emb,
+                role_idx=TYPEb,
+                mask=input_mask,
+                masked_attr_id=masked_attr_id,
+                masked_attr_mask=elem_mask_attr_mask,
+            )
             preds = decoder(ctx)
+            if name == 'size':
+                preds = apply_size_output_activation(preds, size_output_config)
 
         for mbi, bi in enumerate(batch_idx):
             for s in range(S):
@@ -179,13 +512,36 @@ def main():
                 if np.all(gt_vec == 0):
                     continue
                 pred_vec = preds[mbi, s].cpu().numpy().astype(np.float32)
+                if (
+                    name == 'pos'
+                    and (
+                        partial_pos_mask
+                        or pos_target_transform != 'coordinate'
+                        or pos_target_normalization != 'fixed'
+                    )
+                ):
+                    size_start, size_end = fields['size']['offset']
+                    size_vec = X_all[bi, s, size_start:size_end].astype(np.float32)
+                    canvas_size_vec = (
+                        canvas_sizes_all[bi]
+                        if canvas_sizes_all is not None
+                        else None
+                    )
+                    pred_vec = convert_pos_prediction_for_display(
+                        pred_vec,
+                        size_vec,
+                        pos_dim_index if partial_pos_mask else None,
+                        pos_target_transform,
+                        pos_target_normalization,
+                        canvas_size_vec,
+                    )
                 gt_list.append(gt_vec)
                 pred_list.append(pred_vec)
                 # store poster index (bi) and slot index (s) to trace back
                 meta_list.append((bi, s))
 
         # cap points to max_points for plotting speed
-        if len(gt_list) >= args.max_points:
+        if target_pairs is None and args.max_points > 0 and len(gt_list) >= args.max_points:
             break
 
     if len(gt_list) == 0:
@@ -223,9 +579,14 @@ def main():
                         pid = _norm_pid(row[0])
                         poster_idx_to_id[i] = pid
         # load crello elements CSV to map poster_id -> canvas sizes (first occurrence)
-        crello_elements = Path(base) / f'crello_{args.split}_elements.csv'
+        source_split = args.split.split('_', 1)[0]
+        metadata_candidates = [
+            Path(base) / f'crello_{source_split}_elements_per_image.csv',
+            Path(base) / f'crello_{source_split}_elements.csv',
+        ]
+        crello_elements = next((path for path in metadata_candidates if path.exists()), None)
         poster_canvas = {}
-        if crello_elements.exists():
+        if crello_elements is not None:
             with crello_elements.open() as f:
                 r = csv.reader(f)
                 hdr = next(r)
@@ -278,15 +639,14 @@ def main():
                 pos_vec = X_all[bi, s, pos_start:pos_end].astype(np.float32)
                 for v in pos_vec.tolist():
                     row.append(float(v))
-                # midpoint using GT width/height (scale by 1000 as requested)
-                astart, aend = fields[name]['offset']
-                gt_vec = X_all[bi, s, astart:aend].astype(np.float32)
-                # guard for 2D gt (width,height)
-                if gt_vec.shape[0] >= 2:
+                # midpoint using GT position and size (scale by 1000).
+                size_start, size_end = fields['size']['offset']
+                size_vec = X_all[bi, s, size_start:size_end].astype(np.float32)
+                if pos_vec.shape[0] >= 2 and size_vec.shape[0] >= 2:
                     left = float(pos_vec[0])
                     top = float(pos_vec[1])
-                    width = float(gt_vec[0])
-                    height = float(gt_vec[1])
+                    width = float(size_vec[0])
+                    height = float(size_vec[1])
                     mx = (left + 0.5 * width) * 1000.0
                     my = (top + 0.5 * height) * 1000.0
                 else:
@@ -310,6 +670,9 @@ def main():
                 row += [float(x) for x in abs_err.tolist()]
                 writer.writerow(row)
         print('Saved CSV to', csv_path)
+
+    if args.no_plot:
+        return
 
     # if multidimensional, plot first dim and warn
     if gt_arr.shape[1] > 1:

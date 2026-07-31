@@ -91,6 +91,9 @@ def main():
     parser = argparse.ArgumentParser(description='Prepare per-poster inputs from per-image elements table')
     parser.add_argument('--input', type=str, default=None, help='Explicit input per-image parquet/csv path (overrides default search)')
     parser.add_argument('--out-prefix', type=str, default=None, help='Output filename prefix within data/crello (e.g. poster_inputs_train)')
+    parser.add_argument('--text-render-col', default='text_render_embedding', help='Optional column containing specialized rendered-text embeddings')
+    parser.add_argument('--zero-text-image-with-text-render', action=argparse.BooleanOptionalAction, default=True, help='When text-render embeddings exist, zero CLIP image features for text elements')
+    parser.add_argument('--strict-text-render', action='store_true', help='Fail if --text-render-col exists but cannot be parsed')
     args = parser.parse_args()
 
     # base_dir should be the project's data/crello directory relative to this script
@@ -209,6 +212,7 @@ def main():
         # no font column: create a font_idx column of zeros
         df['font_idx'] = np.zeros((len(df),), dtype=np.int32)
         unique_vals = [0]
+    is_text_element = df['font_idx'].values.astype(np.int32) != 0
 
     # element type handling: prefer an integer 'type' column if present
     # expected semantic codes (example): 0=vector shape, 1=text, 2=image, 3=pure color, 4=image_no_background
@@ -265,10 +269,71 @@ def main():
         # redundant check; handled above
         pass
 
+    text_render_feats = None
+    text_render_dim = 0
+    if args.text_render_col and args.text_render_col in df.columns:
+        values = df[args.text_render_col].tolist()
+        inferred_dim = None
+        parsed = []
+        for v in values:
+            arr = None
+            if v is not None and not (isinstance(v, float) and math.isnan(v)):
+                try:
+                    if isinstance(v, str):
+                        v = json.loads(v)
+                    arr = np.asarray(v, dtype=np.float32)
+                    if arr.ndim != 1 or arr.size == 0:
+                        arr = None
+                except Exception:
+                    arr = None
+            parsed.append(arr)
+            if inferred_dim is None and arr is not None:
+                inferred_dim = int(arr.size)
+        if inferred_dim is None:
+            msg = f"Column {args.text_render_col!r} exists but no valid vectors were found"
+            if args.strict_text_render:
+                raise ValueError(msg)
+            print('Warning:', msg, '- skipping text_render field')
+        else:
+            text_render_dim = inferred_dim
+            text_render_feats = np.zeros((len(df), text_render_dim), dtype=np.float32)
+            bad = 0
+            for i, arr in enumerate(parsed):
+                if arr is None:
+                    continue
+                if arr.size != text_render_dim:
+                    bad += 1
+                    continue
+                text_render_feats[i] = arr.astype(np.float32, copy=False)
+            if bad:
+                msg = f"{bad} {args.text_render_col!r} vectors had the wrong dimension"
+                if args.strict_text_render:
+                    raise ValueError(msg)
+                print('Warning:', msg)
+            if args.zero_text_image_with_text_render:
+                img_feats[is_text_element] = 0.0
+            print(
+                f"Using '{args.text_render_col}' as separate text_render field "
+                f"(dim={text_render_dim}); zero_text_image={args.zero_text_image_with_text_render}"
+            )
+
     # build per-element feature vector: [img(512) | text(text_dim) | pos(2) | size(2) | angle(1) | opacity(1)]
-    feat_dim = img_feats.shape[1] + text_embs.shape[1] + pos.shape[1] + size.shape[1] + angle.shape[1] + opacity.shape[1]
+    arrays = [img_feats]
+    field_specs = [('image', img_dim)]
+    if text_render_feats is not None:
+        arrays.append(text_render_feats)
+        field_specs.append(('text_render', text_render_dim))
+    arrays += [text_embs, pos, size, angle, opacity]
+    field_specs += [
+        ('text', text_embs.shape[1]),
+        ('pos', pos.shape[1]),
+        ('size', size.shape[1]),
+        ('angle', angle.shape[1]),
+        ('opacity', opacity.shape[1]),
+    ]
+    feat_dim = sum(arr.shape[1] for arr in arrays)
     print('Per-element feature dim:', feat_dim)
-    elem_feats = np.concatenate([img_feats, text_embs, pos, size, angle, opacity], axis=1)
+    elem_feats = np.concatenate(arrays, axis=1)
 
     # group by poster and build fixed-length sequences
     df['_orig_idx'] = np.arange(len(df))
@@ -347,7 +412,7 @@ def main():
 
     # write schema to help downstream slicing
     schema = {}
-    fields = [('image', img_dim), ('text', text_embs.shape[1]), ('pos', pos.shape[1]), ('size', size.shape[1]), ('angle', angle.shape[1]), ('opacity', opacity.shape[1])]
+    fields = field_specs
     offsets = {}
     cur = 0
     for name, d in fields:
@@ -360,6 +425,11 @@ def main():
     schema['font'] = { 'path': os.path.basename(out_font), 'num_fonts': len(unique_vals) }
     # type metadata: path and number of unique type ids
     schema['type'] = { 'path': os.path.basename(out_type), 'num_types': len(unique_type_vals) }
+    if text_render_feats is not None:
+        schema['text_render'] = {
+            'source_column': args.text_render_col,
+            'zero_text_image_with_text_render': bool(args.zero_text_image_with_text_render),
+        }
     try:
         with open(schema_p, 'w', encoding='utf8') as f:
             json.dump(schema, f, indent=2)
