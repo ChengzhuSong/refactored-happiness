@@ -94,6 +94,16 @@ def main():
     parser.add_argument('--text-render-col', default='text_render_embedding', help='Optional column containing specialized rendered-text embeddings')
     parser.add_argument('--zero-text-image-with-text-render', action=argparse.BooleanOptionalAction, default=True, help='When text-render embeddings exist, zero CLIP image features for text elements')
     parser.add_argument('--strict-text-render', action='store_true', help='Fail if --text-render-col exists but cannot be parsed')
+    parser.add_argument(
+        '--font-id-mode',
+        choices=['dense', 'raw'],
+        default='dense',
+        help=(
+            'dense remaps the font IDs in each input table to 0..K-1; raw keeps '
+            'the original numeric font IDs as model indices, which is safer when '
+            'train/validation/test are prepared separately.'
+        ),
+    )
     args = parser.parse_args()
 
     # base_dir should be the project's data/crello directory relative to this script
@@ -195,10 +205,19 @@ def main():
     if 'font' in df.columns:
         # attempt to interpret as integers (existing dataset stores font as index)
         raw = pd.to_numeric(df['font'], errors='coerce').fillna(0).astype(int).tolist()
-        unique_vals = sorted(set(raw))
-        # create dense mapping old_id -> dense_idx
-        dense_map = {v: i for i, v in enumerate(unique_vals)}
-        font_idx_arr = np.array([dense_map.get(v, 0) for v in raw], dtype=np.int32)
+        if args.font_id_mode == 'raw':
+            if min(raw) < 0:
+                raise ValueError('--font-id-mode raw requires non-negative numeric font IDs')
+            # Keep original IDs so the same font has the same embedding index
+            # across separately-prepared train/validation/test inputs. Include
+            # unused IDs in the vocab so num_fonts == max_id + 1.
+            unique_vals = list(range(max(raw) + 1)) if raw else [0]
+            font_idx_arr = np.array(raw, dtype=np.int32)
+        else:
+            unique_vals = sorted(set(raw))
+            # create dense mapping old_id -> dense_idx
+            dense_map = {v: i for i, v in enumerate(unique_vals)}
+            font_idx_arr = np.array([dense_map.get(v, 0) for v in raw], dtype=np.int32)
         df['font_idx'] = font_idx_arr
         # write vocab mapping (list of original ids in dense order)
         try:

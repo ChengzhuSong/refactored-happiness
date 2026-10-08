@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Transform-Crello: one-page overview</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #5f6368; --line: #d0d4da;
+    --card: #f6f7f9; --blue: #2f6fd6; --orange: #d9822b; --green: #2e8b57; --red: #c0392b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --fg: #ececee; --muted: #a0a4ab; --line: #3a3d42;
+      --card: #222427; --blue: #6ea0ff; --orange: #f0a25a; --green: #5cc58a; --red: #ef7a6d;
+    }
+  }
+  @page { size: A4 landscape; margin: 8mm; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px 22px; background: var(--bg); color: var(--fg);
+         font: 13px/1.4 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 2px; }
+  .sub { color: var(--muted); margin: 0 0 14px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .card h2 { font-size: 14px; margin: 0 0 6px; display: flex; gap: 8px; align-items: center; }
+  .num { display: inline-flex; width: 20px; height: 20px; border-radius: 50%; background: var(--fg);
+         color: var(--bg); font-size: 12px; align-items: center; justify-content: center; flex: none; }
+  .span2 { grid-column: span 2; }
+  .span3 { grid-column: span 3; }
+  p { margin: 4px 0; }
+  ul { margin: 4px 0; padding-left: 18px; }
+  li { margin: 2px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 4px; }
+  th, td { text-align: left; padding: 2px 6px; border-bottom: 1px solid var(--line); }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  .best { font-weight: 700; color: var(--green); }
+  .tag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .look { background: color-mix(in srgb, var(--blue) 18%, transparent); color: var(--blue); }
+  .pull { background: color-mix(in srgb, var(--orange) 20%, transparent); color: var(--orange); }
+  .both { background: color-mix(in srgb, var(--green) 20%, transparent); color: var(--green); }
+  .warn { color: var(--red); font-weight: 600; }
+  .muted { color: var(--muted); }
+  svg text { fill: var(--fg); font-family: inherit; }
+  svg .box { fill: var(--bg); stroke: var(--line); }
+  svg .hl { fill: none; stroke: var(--orange); stroke-width: 2; stroke-dasharray: 4 3; }
+  svg .arrow { stroke: var(--muted); stroke-width: 1.5; fill: none; marker-end: url(#ah); }
+  svg .small { font-size: 11px; fill: var(--muted); }
+  @media print {
+    body { padding: 0; font-size: 10.5px; zoom: 0.9; }
+    h1 { font-size: 17px; }
+    .sub { margin-bottom: 8px; }
+    .grid { gap: 7px; }
+    .card { padding: 6px 9px; }
+    .card h2 { font-size: 12.5px; margin-bottom: 3px; }
+    table { font-size: 10px; }
+    svg { max-height: 120px; }
+  }
+  .bar { height: 9px; border-radius: 2px; display: inline-block; vertical-align: middle; }
+</style>
+</head>
+<body>
+
+<h1>Transform-Crello: what has the model learned about poster layout?</h1>
+<p class="sub">Hide one attribute of a text element → predict it from the rest of the poster → look inside the model to see which other elements it used.</p>
+
+<div class="grid">
+
+  <!-- 1. Goal + data -->
+  <div class="card">
+    <h2><span class="num">1</span>Goal and data</h2>
+    <p><b>Question:</b> do poster elements depend on each other, and can a trained model show <i>how</i>?</p>
+    <p><b>Data:</b> Crello posters. Each poster = a list of <b>elements</b> (text, image, shape). Each element has <b>attributes</b>:</p>
+    <p class="muted">image · text · text_render · <b>pos</b> (x, y) · <b>size</b> (w, h) · angle · opacity · font</p>
+    <p>Text boxes use the <b>tight visible-text bbox</b> (fitted to the actual ink, not the padded box).</p>
+  </div>
+
+  <!-- 2. The game + model -->
+  <div class="card span2">
+    <h2><span class="num">2</span>The "fill in the blank" game and the model</h2>
+    <svg viewBox="0 0 700 150" width="100%" role="img" aria-label="Two-stage model diagram">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker></defs>
+      <!-- poster -->
+      <rect class="box" x="5" y="15" width="120" height="120" rx="6"/>
+      <text x="65" y="11" text-anchor="middle" class="small">poster</text>
+      <rect class="box" x="18" y="28" width="94" height="18" rx="3"/><text x="65" y="41" text-anchor="middle" font-size="10">Title</text>
+      <rect class="hl" x="30" y="56" width="70" height="14" rx="3"/><text x="65" y="67" text-anchor="middle" font-size="10">??? (target)</text>
+      <rect class="box" x="18" y="80" width="40" height="40" rx="3"/><text x="38" y="104" text-anchor="middle" font-size="10">img</text>
+      <rect class="box" x="66" y="92" width="46" height="12" rx="3"/><text x="89" y="101" text-anchor="middle" font-size="9">text</text>
+      <path class="arrow" d="M128,75 L160,75"/>
+      <!-- attribute stage -->
+      <rect class="box" x="163" y="25" width="165" height="100" rx="6"/>
+      <text x="245" y="43" text-anchor="middle" font-weight="600" font-size="12">Stage 1: attribute stage</text>
+      <text x="245" y="62" text-anchor="middle" class="small">each element: 1 token / attribute</text>
+      <text x="245" y="78" text-anchor="middle" class="small">small transformer + pooling</text>
+      <text x="245" y="94" text-anchor="middle" class="small">→ one vector per element</text>
+      <text x="245" y="114" text-anchor="middle" font-size="10" fill="var(--orange)" style="fill:var(--orange)">target's size (or pos) = mask token</text>
+      <path class="arrow" d="M330,75 L362,75"/>
+      <!-- element stage -->
+      <rect class="box" x="365" y="25" width="165" height="100" rx="6"/>
+      <text x="447" y="43" text-anchor="middle" font-weight="600" font-size="12">Stage 2: element stage</text>
+      <text x="447" y="62" text-anchor="middle" class="small">transformer across all</text>
+      <text x="447" y="78" text-anchor="middle" class="small">elements of the poster</text>
+      <text x="447" y="94" text-anchor="middle" class="small">(this is where context mixes)</text>
+      <path class="arrow" d="M532,75 L564,75"/>
+      <!-- output -->
+      <rect class="box" x="567" y="45" width="128" height="60" rx="6"/>
+      <text x="631" y="70" text-anchor="middle" font-weight="600" font-size="12">Prediction</text>
+      <text x="631" y="88" text-anchor="middle" class="small">target w, h  or  x, y</text>
+    </svg>
+    <p><b>Two separate models:</b> one predicts hidden <b>size</b>, one predicts hidden <b>position</b>. Accuracy matters only enough to make the interpretation believable.</p>
+  </div>
+
+  <!-- 3. Baselines -->
+  <div class="card">
+    <h2><span class="num">3</span>Check 1: does it really use context?</h2>
+    <p>Compare with simple linear models. Test error (avg MAE, lower is better):</p>
+    <table>
+      <tr><th>Method</th><th class="r">Size</th><th class="r">Pos</th></tr>
+      <tr><td>Target only</td><td class="r">0.078</td><td class="r">0.175</td></tr>
+      <tr><td>Target + hand-made context</td><td class="r">0.070</td><td class="r">0.164</td></tr>
+      <tr><td>+ font</td><td class="r">0.070</td><td class="r">0.165</td></tr>
+      <tr><td><b>Transformer (full poster)</b></td><td class="r best">0.033</td><td class="r best">0.089</td></tr>
+    </table>
+    <p>About <b>half the error</b> of the best baseline, so the model is using poster context, not a shortcut.</p>
+  </div>
+
+  <!-- 4. Interpretation tools -->
+  <div class="card span2">
+    <h2><span class="num">4</span>Check 2: what is it using? Two tools</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+      <div><span class="tag look">Attention rollout</span>
+        <p>Read the model's attention weights through all layers.</p>
+        <p class="muted">"Where the model <b>looks</b>." Cheap, but looking ≠ using.</p></div>
+      <div><span class="tag pull">Ablation</span>
+        <p>Hide one other element (or one of its attributes) and measure how much the prediction moves.</p>
+        <p class="muted">"What <b>changes the answer</b>." Functional evidence.</p></div>
+      <div><span class="tag both">Both agree</span>
+        <p>If attention and ablation point to the same source, call it a <b>robust learned relation</b>.</p>
+        <p class="warn">Never claim attention alone is causal.</p></div>
+    </div>
+    <p style="margin-top:6px">Done at three zoom levels: <b>(a)</b> which <i>elements</i> matter · <b>(b)</b> which of the target's <i>own attributes</i> matter · <b>(c)</b> which <i>attribute of which other element</i> matters.</p>
+  </div>
+
+  <!-- 5. Findings -->
+  <div class="card span2">
+    <h2><span class="num">5</span>Findings (50 random test targets each)</h2>
+    <table>
+      <tr><th>Zoom level</th><th>Main result</th><th class="r">Attn vs ablation</th></tr>
+      <tr><td>(a) Elements, size model</td>
+          <td>Top source is <b>text</b> in 76% of cases; same-column elements matter more</td>
+          <td class="r">Spearman 0.46</td></tr>
+      <tr><td>(b) Own attributes</td>
+          <td>Size model leans on own <b>pos</b> + <b>text</b>; pos model leans on own <b>size</b></td>
+          <td class="r">Pearson 0.44 / 0.74</td></tr>
+      <tr><td>(c) Other elements' attributes</td>
+          <td>Size ← others' <b>size</b>, then <b>pos</b>. Pos ← others' <b>pos</b>, then <b>size</b>. Text sources &gt; non-text</td>
+          <td class="r">Spearman 0.64 / 0.68</td></tr>
+    </table>
+    <p><b>Takeaway:</b> the model mainly learned <b>geometric layout relations</b> (size and position of nearby, aligned text), not visual style.</p>
+  </div>
+
+  <!-- 6. Robustness -->
+  <div class="card">
+    <h2><span class="num">6</span>Robustness check</h2>
+    <p><b>Worry:</b> ablation used an artificial "mask token". Maybe the model only reacts to that odd token.</p>
+    <p><b>Fix:</b> instead swap in a <b>real value from a random other element</b>, then rerun (c).</p>
+    <ul>
+      <li>Same top attributes (size, pos, text): <b>holds</b></li>
+      <li>Text &gt; non-text: <b>holds</b></li>
+      <li>Mask vs swap agreement: Spearman 0.48 / 0.57</li>
+      <li class="warn">angle, opacity drop to ~0: mask token overstated them</li>
+    </ul>
+  </div>
+
+  <!-- 7. Story + next -->
+  <div class="card span3">
+    <h2><span class="num">7</span>Paper story and what's left</h2>
+    <div style="display:grid;grid-template-columns:2fr 1fr;gap:14px">
+      <p><b>Story:</b> a masked-attribute transformer reconstructs text size and position from poster context → it clearly beats target-only and hand-made-context baselines → attention + ablation show it relies on geometric relations between elements (especially aligned text) → these hold when the ablation uses realistic swaps instead of mask tokens.</p>
+      <ul>
+        <li>Consolidate results into one write-up / paper tables</li>
+        <li>Pick example posters (agree / disagree / tight-bbox #519)</li>
+        <li>Commit the uncommitted scripts</li>
+      </ul>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

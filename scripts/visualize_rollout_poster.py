@@ -10,6 +10,8 @@ import mimetypes
 import os
 from pathlib import Path
 
+import pandas as pd
+
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -100,6 +102,15 @@ def load_rollout_records(path):
 
 
 def load_elements(path, poster_id):
+    if str(path).endswith(".parquet"):
+        df = pd.read_parquet(path, columns=[col for col in ELEMENT_COLUMNS if col != "element_text"])
+        rows = df[df["poster_id"].astype(str) == str(poster_id)].to_dict("records")
+        rows = [{col: "" if row.get(col) is None else str(row.get(col, "")) for col in ELEMENT_COLUMNS} for row in rows]
+        rows.sort(key=lambda r: (inum(r.get("element_index")), inum(r.get("image_pos"))))
+        if not rows:
+            raise ValueError(f"No elements found for poster_id={poster_id!r} in {path}")
+        return rows
+
     rows = []
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -117,6 +128,19 @@ def load_elements_many(path, poster_ids):
     grouped = {pid: [] for pid in wanted}
     if not wanted:
         return grouped
+    if str(path).endswith(".parquet"):
+        df = pd.read_parquet(path, columns=[col for col in ELEMENT_COLUMNS if col != "element_text"])
+        df["poster_id"] = df["poster_id"].astype(str)
+        df = df[df["poster_id"].isin(wanted)]
+        for row in df.to_dict("records"):
+            pid = str(row.get("poster_id", ""))
+            grouped.setdefault(pid, []).append(
+                {col: "" if row.get(col) is None else str(row.get(col, "")) for col in ELEMENT_COLUMNS}
+            )
+        for rows in grouped.values():
+            rows.sort(key=lambda r: (inum(r.get("element_index")), inum(r.get("image_pos"))))
+        return grouped
+
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -192,6 +216,9 @@ def render_html(record, rows, base_dir):
     poster_id = str(record.get("poster_id", ""))
     masked_slot = int(record.get("slot"))
     top = record.get("top", [])
+    score_label = str(record.get("score_label") or "Score")
+    source_label = str(record.get("source_label") or "top rollout source")
+    title_prefix = str(record.get("title_prefix") or "Rollout Overlay")
     score_by_slot = {int(slot): float(score) for slot, score in top}
     rank_by_slot = {int(slot): rank + 1 for rank, (slot, _score) in enumerate(top)}
     max_score = max(score_by_slot.values(), default=1.0)
@@ -313,7 +340,7 @@ def render_html(record, rows, base_dir):
     attr_label = "Position" if mask_attr == "pos" else "Size"
     if mask_attr not in {"pos", "size"}:
         attr_label = mask_attr.title()
-    title = f"Rollout Overlay - {poster_id}"
+    title = f"{title_prefix} - {poster_id}"
     image_markup = (
         f'<img class="poster-img" src="{preview_uri}" alt="poster preview">'
         if preview_uri
@@ -506,7 +533,7 @@ def render_html(record, rows, base_dir):
         <div class="legend">
           <span><span class="swatch" style="border-color:#d62728;background:rgba(214,39,40,.14)"></span>masked text {html.escape(mask_attr)} target</span>
           <span><span class="swatch" style="border-color:#f97316;border-style:dashed;background:rgba(249,115,22,.08)"></span>predicted {html.escape(mask_attr)}</span>
-          <span><span class="swatch" style="border-color:#1f77b4;background:rgba(31,119,180,.22)"></span>top rollout source</span>
+          <span><span class="swatch" style="border-color:#1f77b4;background:rgba(31,119,180,.22)"></span>{html.escape(source_label)}</span>
           <span><span class="swatch" style="border-color:rgba(15,118,110,.65)"></span>text element</span>
         </div>
       </div>
@@ -524,7 +551,7 @@ def render_html(record, rows, base_dir):
             <tr>
               <th>Rank</th>
               <th>Slot</th>
-              <th>Score</th>
+              <th>{html.escape(score_label)}</th>
               <th>Kind</th>
               <th>Text</th>
               <th>BBox</th>
