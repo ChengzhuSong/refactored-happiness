@@ -41,7 +41,7 @@ from models.heads import (
     make_decoder,
     size_output_config_from_checkpoint,
 )
-from models.two_stage_transformer import AttributeStage, ElementStage
+from models.one_stage_transformer import architecture_from_checkpoint, build_stages
 
 
 def normalize_poster_id(value):
@@ -335,7 +335,9 @@ def main():
         except Exception:
             pass
     num_roles = schema.get('type', {}).get('num_types', int(TYPE_all.max() + 1))
-    attr_stage = AttributeStage(
+    architecture, one_stage_layers = architecture_from_checkpoint(ckpt)
+    attr_stage, elem_stage = build_stages(
+        architecture,
         img_dim=fields['image']['dim'],
         text_render_dim=fields.get('text_render', {}).get('dim', 0),
         txt_dim=fields['text']['dim'],
@@ -343,8 +345,11 @@ def main():
         d_attr=d_attr,
         D_elem=D_elem,
         num_fonts=num_fonts,
+        num_roles=num_roles,
+        max_slots=S,
+        num_attributes=len(tokenizer_order),
+        one_stage_layers=one_stage_layers,
     )
-    elem_stage = ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=S, num_attributes=len(tokenizer_order))
 
     attr_stage.load_state_dict(ckpt['attr_stage'])
     elem_stage.load_state_dict(ckpt['elem_stage'])

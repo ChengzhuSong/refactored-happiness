@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as torch_F
-from models.two_stage_transformer import AttributeStage, ElementStage
+from models.one_stage_transformer import build_stages
 from models.heads import apply_size_output_activation, make_decoder
 
 
@@ -851,6 +851,14 @@ parser.add_argument('--mask-gate-font', action='store_true', help='Gate masking 
 parser.add_argument('--patience', type=int, default=50, help='Early stopping patience on validation loss (epochs)')
 parser.add_argument('--save-dir', type=str, default='checkpoints', help='Directory to save best model checkpoints')
 parser.add_argument('--seed', type=int, default=42)
+parser.add_argument(
+    '--architecture',
+    choices=['two-stage', 'one-stage'],
+    default='two-stage',
+    help='two-stage: per-element attribute transformer then element transformer; '
+    'one-stage: all attribute tokens of all elements in one transformer',
+)
+parser.add_argument('--one-stage-layers', type=int, default=4, help='Transformer layers for --architecture one-stage')
 args = parser.parse_args()
 
 if args.wandb_log_every <= 0:
@@ -972,7 +980,8 @@ data_paths = {
 print('num_fonts', num_fonts, 'num_roles', num_roles)
 
 # build models
-attr_stage = AttributeStage(
+attr_stage, elem_stage = build_stages(
+    args.architecture,
     img_dim=fields['image']['dim'],
     text_render_dim=fields.get('text_render', {}).get('dim', 0),
     txt_dim=fields['text']['dim'],
@@ -980,9 +989,17 @@ attr_stage = AttributeStage(
     d_attr=d_attr,
     D_elem=D_elem,
     num_fonts=num_fonts,
-).to(device)
-
-elem_stage = ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=S, num_attributes=len(tokenizer_order)).to(device)
+    num_roles=num_roles,
+    max_slots=S,
+    num_attributes=len(tokenizer_order),
+    one_stage_layers=args.one_stage_layers,
+)
+attr_stage = attr_stage.to(device)
+elem_stage = elem_stage.to(device)
+print(
+    'architecture', args.architecture,
+    'params', sum(p.numel() for m in (attr_stage, elem_stage) for p in m.parameters()),
+)
 
 # per-attribute decoders (regressors) for continuous attributes
 decoders = {name: make_decoder(D_elem, fields[name]['dim']).to(device) for name in attr_names}
@@ -2372,6 +2389,8 @@ for epoch in range(epochs):
                         'num_fonts': num_fonts,
                         'num_roles': num_roles,
                         'max_slots': S,
+                        'architecture': args.architecture,
+                        'one_stage_layers': args.one_stage_layers,
                     },
                     'wandb': {
                         'run_id': wandb_run.id if wandb_run is not None else None,

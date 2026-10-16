@@ -35,7 +35,7 @@ from models.heads import (  # noqa: E402
     make_decoder,
     size_output_config_from_checkpoint,
 )
-from models.two_stage_transformer import AttributeStage, ElementStage  # noqa: E402
+from models.one_stage_transformer import architecture_from_checkpoint, build_stages  # noqa: E402
 
 
 def normalize_poster_id(value):
@@ -232,7 +232,9 @@ def make_models(ckpt, schema, fields, tokenizer_order, font_all, type_all, slots
     if "attr_stage" in ckpt and "tokenizer.font_emb.weight" in ckpt["attr_stage"]:
         num_fonts = int(ckpt["attr_stage"]["tokenizer.font_emb.weight"].shape[0])
     num_roles = schema.get("type", {}).get("num_types", int(type_all.max() + 1))
-    attr_stage = AttributeStage(
+    architecture, one_stage_layers = architecture_from_checkpoint(ckpt)
+    attr_stage, elem_stage = build_stages(
+        architecture,
         img_dim=fields["image"]["dim"],
         text_render_dim=fields.get("text_render", {}).get("dim", 0),
         txt_dim=fields["text"]["dim"],
@@ -240,12 +242,10 @@ def make_models(ckpt, schema, fields, tokenizer_order, font_all, type_all, slots
         d_attr=128,
         D_elem=256,
         num_fonts=num_fonts,
-    )
-    elem_stage = ElementStage(
-        D_elem=256,
         num_roles=num_roles,
         max_slots=slots,
         num_attributes=len(tokenizer_order),
+        one_stage_layers=one_stage_layers,
     )
     return attr_stage, elem_stage, ckpt_args, ckpt_task
 
