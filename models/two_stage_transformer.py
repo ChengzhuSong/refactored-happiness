@@ -369,9 +369,11 @@ class ElementStage(nn.Module):
         mlp_mult: int = 4,
         dropout: float = 0.1,
         num_attributes: int = 0,
+        use_slot_pos_emb: bool = True,
     ) -> None:
         super().__init__()
         self.D_elem = D_elem
+        self.use_slot_pos_emb = bool(use_slot_pos_emb)
         self.num_roles = max(1, int(num_roles))
         self.max_slots = int(max_slots)
 
@@ -463,10 +465,10 @@ class ElementStage(nn.Module):
             x = x + r
 
         # add slot positional embeddings
-        pos_idx = torch.arange(S, device=device).unsqueeze(0).expand(B, S)
-        pos_e = self.slot_pos_emb(pos_idx)
-        # add per-slot positional embedding (slot index)
-        x = x + pos_e
+        # slot index equals stacking order in Crello, so tasks about order must disable this
+        if self.use_slot_pos_emb:
+            pos_idx = torch.arange(S, device=device).unsqueeze(0).expand(B, S)
+            x = x + self.slot_pos_emb(pos_idx)
 
         # prepare transformer input: (S, B, D)
         t_in = x.transpose(0, 1)

@@ -222,31 +222,30 @@ th:first-child, td:first-child { text-align:left; } th { color:var(--text-second
 .legend svg { width:34px; height:14px; vertical-align:middle; margin-right:6px; }
 .controls { display:flex; gap:16px; align-items:center; margin:10px 0 14px; color:var(--text-secondary); flex-wrap:wrap; }
 select { font:inherit; }
-.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(440px,1fr)); gap:12px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px; }
 .card { background:var(--surface-1); border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
 .card header { font-size:12.5px; margin-bottom:6px; } .muted { color:var(--muted); }
 .txt { color:var(--text-secondary); font-style:italic; }
-.panels { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-.panel figcaption { font-size:12px; color:var(--text-secondary); margin-bottom:3px; display:flex; justify-content:space-between; }
-.panel figcaption b { font-variant-numeric:tabular-nums; }
+.errs { font-size:12.5px; color:var(--text-secondary); margin-bottom:5px; display:flex; gap:14px; font-variant-numeric:tabular-nums; }
+.errs i { display:inline-block; width:14px; height:0; border-top:3px solid; vertical-align:middle; margin-right:5px; }
 figure { margin:0; }
-.poster { position:relative; width:100%; max-height:380px; background:var(--grid); border-radius:4px; overflow:hidden; }
+.poster { position:relative; width:100%; max-height:460px; background:var(--grid); border-radius:4px; overflow:hidden; }
 .poster img, .poster svg { position:absolute; inset:0; width:100%; height:100%; }
 .poster rect { fill:none; vector-effect:non-scaling-stroke; }
 .halo { stroke:rgba(0,0,0,.55); stroke-width:4.5; }
 .gt { stroke:#fff; stroke-width:2; stroke-dasharray:5 3; }
-.pa { stroke:var(--s1); stroke-width:2.5; } .pb { stroke:var(--s2); stroke-width:2.5; }
+.pa { stroke:var(--s1); stroke-width:2.5; } .pb { stroke:var(--s2); stroke-width:5; } .halo.wide { stroke-width:7; }
 .win { color:var(--text-primary); font-weight:600; }
 </style></head><body><div class="viz-root">
 <h1>__NAME_A__ vs __NAME_B__ model: predicting a hidden text __ATTR__</h1>
 <p>Random text elements from the training and test sets. For each, the text's __ATTR__ is hidden and both models predict it from the rest of the poster.
-Each card shows the same poster twice: the left panel shows the __NAME_A__ model's prediction, the right panel the __NAME_B__ model's. The white dashed box is where the text really is.
+Each card shows the poster once with three boxes: where the text really is (white dashed), the __NAME_A__ prediction (blue) and the __NAME_B__ prediction (orange, drawn thicker underneath so it stays visible when the two predictions overlap).
 Error = mean absolute difference over the two coordinates (canvas units / 1000, about 1 px per 0.001).</p>
 <table id="summary"><thead><tr><th>Split</th><th>Examples</th><th>__NAME_A__ mean error</th><th>__NAME_B__ mean error</th><th>__NAME_A__ median</th><th>__NAME_B__ median</th><th>__NAME_B__ closer</th></tr></thead><tbody></tbody></table>
 <div class="legend">
  <span><svg viewBox="0 0 34 14"><rect x="2" y="2" width="30" height="10" fill="none" stroke="rgba(0,0,0,.55)" stroke-width="4"/><rect x="2" y="2" width="30" height="10" fill="none" stroke="#fff" stroke-width="2" stroke-dasharray="5 3"/></svg>ground truth</span>
  <span><svg viewBox="0 0 34 14"><rect x="2" y="2" width="30" height="10" fill="none" stroke="var(--s1)" stroke-width="2.5"/></svg>__NAME_A__ prediction</span>
- <span><svg viewBox="0 0 34 14"><rect x="2" y="2" width="30" height="10" fill="none" stroke="var(--s2)" stroke-width="2.5"/></svg>__NAME_B__ prediction</span>
+ <span><svg viewBox="0 0 34 14"><rect x="2" y="2" width="30" height="10" fill="none" stroke="var(--s2)" stroke-width="4"/></svg>__NAME_B__ prediction</span>
 </div>
 <div class="controls">
  <label>Show <select id="split"><option value="all">train and test</option><option value="train">train only</option><option value="test">test only</option></select></label>
@@ -266,20 +265,16 @@ function box(r, pred) {
 function rects(b, cls) {
   const [x, y, w, h] = b.map(v => v * 1000);
   const a = `x="${x}" y="${y}" width="${Math.max(w, 1)}" height="${Math.max(h, 1)}"`;
-  return `<rect class="halo" ${a}/><rect class="${cls}" ${a}/>`;
-}
-function panel(r, which) {
-  const [cw, ch] = r.canvas, pred = which === 'a' ? r.a : r.b, err = which === 'a' ? r.ea : r.eb;
-  const other = which === 'a' ? r.eb : r.ea, name = which === 'a' ? '__NAME_A__' : '__NAME_B__';
-  const gt = [r.pos[0], r.pos[1], r.size[0], r.size[1]];
-  return `<figure class="panel"><figcaption><span>${name}</span><b class="${err < other ? 'win' : ''}">error ${f4(err)}</b></figcaption>
-    <div class="poster" style="aspect-ratio:${cw}/${ch}"><img loading="lazy" src="${r.img}" alt="">
-    <svg viewBox="0 0 ${cw*1000} ${ch*1000}" preserveAspectRatio="none">${rects(gt, 'gt')}${rects(box(r, pred), which === 'a' ? 'pa' : 'pb')}</svg></div></figure>`;
+  return `<rect class="halo${cls === 'pb' ? ' wide' : ''}" ${a}/><rect class="${cls}" ${a}/>`;
 }
 function card(r) {
+  const [cw, ch] = r.canvas, gt = [r.pos[0], r.pos[1], r.size[0], r.size[1]];
+  const err = (name, cls, e, other) => `<span><i style="border-color:var(${cls})"></i>${name} <b class="${e < other ? 'win' : ''}">${f4(e)}</b></span>`;
   return `<article class="card"><header><b>${r.split} #${r.i}</b> <span class="muted">slot ${r.slot}</span>
     ${r.text ? `· <span class="txt">“${r.text.replace(/</g,'&lt;')}”</span>` : ''}</header>
-    <div class="panels">${panel(r, 'a')}${panel(r, 'b')}</div></article>`;
+    <div class="errs">${err('__NAME_A__', '--s1', r.ea, r.eb)}${err('__NAME_B__', '--s2', r.eb, r.ea)}</div>
+    <div class="poster" style="aspect-ratio:${cw}/${ch}"><img loading="lazy" src="${r.img}" alt="">
+    <svg viewBox="0 0 ${cw*1000} ${ch*1000}" preserveAspectRatio="none">${rects(box(r, r.b), 'pb')}${rects(box(r, r.a), 'pa')}${rects(gt, 'gt')}</svg></div></article>`;
 }
 function render() {
   const sp = document.getElementById('split').value, key = document.getElementById('sort').value;
