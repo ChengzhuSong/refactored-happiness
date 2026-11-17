@@ -240,6 +240,22 @@ def is_font_gated_attr(name):
     return name in ('pos', 'size')
 
 
+def drop_unplaced_texts(input_mask, target_mask, has_text, generator):
+    """Step-by-step text placement (2026-11-13, order experiment): of the m other text slots of each row, keep a
+    random number k ~ U{0..m} (texts already placed) and remove the rest from the input (texts not placed yet).
+    k is uniform, not per-text coin flips, so "first text, no other text placed" (k = 0) is common in training."""
+    others = input_mask.bool() & has_text.bool() & ~target_mask.bool()
+    m = others.sum(dim=1)
+    k = torch.floor(
+        torch.rand(m.shape, device=others.device, generator=generator) * (m + 1).float()
+    ).long()
+    scores = torch.rand(others.shape, device=others.device, generator=generator)
+    scores = scores.masked_fill(~others, 2.0)
+    rank = scores.argsort(dim=1).argsort(dim=1)
+    unplaced = others & (rank >= k[:, None])
+    return input_mask & ~unplaced
+
+
 def sample_one_slot_per_row(candidate_mask, generator):
     """Sample exactly one True slot from each row that has any candidates."""
     candidate_mask = candidate_mask.bool()
@@ -852,6 +868,24 @@ parser.add_argument('--patience', type=int, default=50, help='Early stopping pat
 parser.add_argument('--save-dir', type=str, default='checkpoints', help='Directory to save best model checkpoints')
 parser.add_argument('--seed', type=int, default=42)
 parser.add_argument(
+    '--drop-text-render',
+    action='store_true',
+    help='Ignore the text_render field even if the input has it (no rendered-text embedding token)',
+)
+parser.add_argument(
+    '--patch-features',
+    default=None,
+    help='Spatial image tokens: name of data/crello/patches_<source split>_<NAME>.npy (rows aligned with the poster '
+    'inputs, shape (N, cells, dim); e.g. baselayers_dinov2s from scripts/build_base_layer_patches.py)',
+)
+parser.add_argument(
+    '--other-texts',
+    choices=['all', 'random-placed'],
+    default='all',
+    help='all: every other text is in the input; random-placed: keep a random number k ~ U{0..m} of the m other '
+    'texts and remove the rest (step-by-step text placement, train and validation)',
+)
+parser.add_argument(
     '--architecture',
     choices=['two-stage', 'one-stage'],
     default='two-stage',
@@ -915,11 +949,29 @@ FONT_all = np.load(font_path, mmap_mode='r')
 TYPE_all = np.load(type_path, mmap_mode='r')
 with open(schema_path, 'r') as f:
     schema = json.load(f)
+if args.drop_text_render:
+    schema = {**schema, 'fields': [f for f in schema['fields'] if f['name'] != 'text_render']}
+    schema.pop('text_render', None)
 
 N = X_all.shape[0]
 S = X_all.shape[1]
 F = X_all.shape[2]
 print(f'dataset shape: N={N}, S={S}, F={F}')
+
+PATCH_all = None
+if args.patch_features:
+    patch_path = os.path.join(base, f"patches_{(args.split or 'train').split('_')[0]}_{args.patch_features}.npy")
+    PATCH_all = np.load(patch_path, mmap_mode='r')
+    if PATCH_all.shape[0] != N:
+        raise ValueError(f'{patch_path} has {PATCH_all.shape[0]} rows, poster inputs have {N}')
+    print('Using patch features:', patch_path, PATCH_all.shape)
+
+
+def patch_batch(patch_array, indices):
+    if patch_array is None:
+        return None
+    return torch.from_numpy(np.asarray(patch_array[np.asarray(indices)], dtype=np.float32)).to(device)
+
 
 # model hyperparams (smaller dims for quick runs; tune as needed)
 batch_size = args.batch_size
@@ -968,6 +1020,9 @@ task_metadata = {
     ),
     'validation_masks_fixed': True,
     'validation_mask_seed': args.seed + 2,
+    'text_render_dropped': bool(args.drop_text_render),
+    'other_texts': args.other_texts,
+    'patch_features': args.patch_features,
 }
 data_paths = {
     'train_X': os.path.abspath(X_path),
@@ -993,6 +1048,7 @@ attr_stage, elem_stage = build_stages(
     max_slots=S,
     num_attributes=len(tokenizer_order),
     one_stage_layers=args.one_stage_layers,
+    patch_dim=int(PATCH_all.shape[2]) if PATCH_all is not None else 0,
 )
 attr_stage = attr_stage.to(device)
 elem_stage = elem_stage.to(device)
@@ -1122,13 +1178,17 @@ if use_canvas_loss:
         raise ValueError('--canvas-loss-weight requires the size field to have width/height dimensions')
 use_canvas_target_normalization = args.pos_target_normalization == 'canvas'
 use_balanced_target_sampling = args.target_mode == 'balanced-text-slots'
+# 2026-11-13: 'pos,size' (size hidden too) is allowed for the full-box center target: the loss target uses the true
+# size from the data, which the model never sees (the size token of the target is masked); logged top-left metrics
+# then use the true size and are slightly optimistic.
+pos_target_mask_lists = (['pos'], ['pos', 'size'])
 if use_canvas_target_normalization:
-    if mask_attrs_mode != 'list' or mask_attr_list != ['pos']:
+    if mask_attrs_mode != 'list' or mask_attr_list not in pos_target_mask_lists or (partial_size_mask and 'size' in mask_attr_list):
         raise ValueError('--pos-target-normalization canvas requires --mask-attrs pos')
     if partial_pos_mask and pos_mask_dim_index is None:
         raise ValueError('--pos-target-normalization canvas could not infer the masked position dimension')
 if args.pos_target_transform == 'center':
-    if mask_attrs_mode != 'list' or mask_attr_list != ['pos']:
+    if mask_attrs_mode != 'list' or mask_attr_list not in pos_target_mask_lists or (partial_size_mask and 'size' in mask_attr_list):
         raise ValueError('--pos-target-transform center requires --mask-attrs pos')
     if fields['pos']['dim'] != 2 or fields['size']['dim'] != 2:
         raise ValueError('--pos-target-transform center requires two-dimensional pos and size fields')
@@ -1489,6 +1549,8 @@ for epoch in range(epochs):
 
         input_mask = valid_mask.clone()
         input_mask[target_mask] = 0
+        if args.other_texts == 'random-placed':
+            input_mask = drop_unplaced_texts(input_mask, target_mask, has_text, train_mask_generator)
 
         # --- presence gating for text and font ---
         # has_text is determined from FONTb above. For font presence (used when gating
@@ -1574,6 +1636,7 @@ for epoch in range(epochs):
             mask=input_mask,
             masked_attr_id=masked_attr_id,
             masked_attr_mask=elem_mask_attr_mask,
+            patch_feats=patch_batch(PATCH_all, batch_idx),
         )
 
         # debug mask counts
@@ -1840,6 +1903,12 @@ for epoch in range(epochs):
     if os.path.exists(val_X_path):
         print('Running validation on', val_prefix)
         val_X_all = np.load(val_X_path, mmap_mode='r')
+        val_PATCH_all = None
+        if PATCH_all is not None:
+            val_PATCH_all = np.load(
+                os.path.join(base, f"patches_{args.val_split.split('_')[0]}_{args.patch_features}.npy"), mmap_mode='r')
+            if val_PATCH_all.shape[0] != val_X_all.shape[0]:
+                raise ValueError('validation patch features and poster inputs have different row counts')
         val_MASK_all = np.load(os.path.join(base, f"{val_prefix}_mask.npy"), mmap_mode='r')
         val_FONT_all = np.load(os.path.join(base, f"{val_prefix}_font_idx.npy"), mmap_mode='r')
         val_TYPE_all = np.load(os.path.join(base, f"{val_prefix}_type_idx.npy"), mmap_mode='r')
@@ -2026,6 +2095,8 @@ for epoch in range(epochs):
 
             input_mask_v = valid_mask_v.clone()
             input_mask_v[target_mask_v] = 0
+            if args.other_texts == 'random-placed':
+                input_mask_v = drop_unplaced_texts(input_mask_v, target_mask_v, FONTv != 0, val_mask_generator)
 
             # --- presence gating for text and font in validation ---
             # has_text_v computed above (Bv, S). For font presence, treat font==0 as absent.
@@ -2106,6 +2177,7 @@ for epoch in range(epochs):
                     mask=input_mask_v,
                     masked_attr_id=masked_attr_id_v,
                     masked_attr_mask=elem_mask_attr_mask_v,
+                    patch_feats=patch_batch(val_PATCH_all, val_poster_indices),
                 )
 
                 total_val_batch = 0.0
@@ -2391,6 +2463,8 @@ for epoch in range(epochs):
                         'max_slots': S,
                         'architecture': args.architecture,
                         'one_stage_layers': args.one_stage_layers,
+                        'patch_dim': int(PATCH_all.shape[2]) if PATCH_all is not None else 0,
+                        'patch_features': args.patch_features,
                     },
                     'wandb': {
                         'run_id': wandb_run.id if wandb_run is not None else None,

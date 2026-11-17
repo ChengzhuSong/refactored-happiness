@@ -246,6 +246,7 @@ def make_models(ckpt, schema, fields, tokenizer_order, font_all, type_all, slots
         max_slots=slots,
         num_attributes=len(tokenizer_order),
         one_stage_layers=one_stage_layers,
+        patch_dim=int((ckpt.get("model_config") or {}).get("patch_dim", 0)),
     )
     return attr_stage, elem_stage, ckpt_args, ckpt_task
 

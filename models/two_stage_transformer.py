@@ -370,6 +370,8 @@ class ElementStage(nn.Module):
         dropout: float = 0.1,
         num_attributes: int = 0,
         use_slot_pos_emb: bool = True,
+        patch_dim: int = 0,
+        patch_fourier: int = 8,
     ) -> None:
         super().__init__()
         self.D_elem = D_elem
@@ -398,6 +400,16 @@ class ElementStage(nn.Module):
             # any) was masked for this slot; added so the transformer
             # knows what to reconstruct.
 
+        # optional spatial image tokens (2026-11-16): a grid of frozen image features (e.g. DINOv2 patches of the
+        # poster's base layers), each placed by the canvas-fraction center of its cell (sin/cos features), with a
+        # learned "patch" type vector; they join the element sequence and are never masked
+        self.patch_dim = int(patch_dim)
+        self.patch_fourier = int(patch_fourier)
+        if self.patch_dim > 0:
+            self.patch_proj = nn.Sequential(nn.LayerNorm(self.patch_dim), nn.Linear(self.patch_dim, D_elem))
+            self.patch_pos_proj = nn.Linear(4 * self.patch_fourier, D_elem)
+            self.patch_type = nn.Parameter(torch.randn(D_elem) * 0.02)
+
         # element-level transformer
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=D_elem, nhead=n_heads, dim_feedforward=D_elem * mlp_mult, dropout=dropout, activation="gelu"
@@ -411,6 +423,7 @@ class ElementStage(nn.Module):
         mask: Optional[torch.Tensor] = None,
         masked_attr_id: Optional[torch.Tensor] = None,
         masked_attr_mask: Optional[torch.Tensor] = None,
+        patch_feats: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Forward pass.
 
@@ -470,20 +483,41 @@ class ElementStage(nn.Module):
             pos_idx = torch.arange(S, device=device).unsqueeze(0).expand(B, S)
             x = x + self.slot_pos_emb(pos_idx)
 
-        # prepare transformer input: (S, B, D)
-        t_in = x.transpose(0, 1)
-
-        # src_key_padding_mask expects True in positions that should be masked (padding)
         src_key_padding_mask = None
         if mask is not None:
             # mask: (B, S) with 1=valid, 0=pad -> invert to True for pad
-            src_key_padding_mask = (mask == 0)
-            # ensure bool on correct device
-            src_key_padding_mask = src_key_padding_mask.to(device=device)
+            src_key_padding_mask = (mask == 0).to(device=device)
 
+        if self.patch_dim > 0:
+            if patch_feats is None:
+                raise ValueError("this ElementStage was built with patch_dim > 0: pass patch_feats (B, P, patch_dim)")
+            x = torch.cat([x, self.patch_tokens(patch_feats.to(device=device, dtype=x.dtype))], dim=1)
+            if src_key_padding_mask is None:
+                src_key_padding_mask = torch.zeros((B, S), dtype=torch.bool, device=device)
+            src_key_padding_mask = torch.cat(
+                [src_key_padding_mask, torch.zeros((B, patch_feats.shape[1]), dtype=torch.bool, device=device)], dim=1)
+
+        # prepare transformer input: (S, B, D)
+        t_in = x.transpose(0, 1)
         t_out = self.transformer(t_in, src_key_padding_mask=src_key_padding_mask)
-        out = t_out.transpose(0, 1).contiguous()
+        out = t_out.transpose(0, 1)[:, :S].contiguous()  # element outputs only
         return out
+
+    def patch_tokens(self, patch_feats: torch.Tensor) -> torch.Tensor:
+        """(B, P, patch_dim) with P = g*g cells in row-major order -> (B, P, D_elem)"""
+        P = patch_feats.shape[1]
+        g = int(round(P ** 0.5))
+        if g * g != P:
+            raise ValueError(f"patch grid must be square, got {P} cells")
+        dev = patch_feats.device
+        c = (torch.arange(g, device=dev, dtype=torch.float32) + 0.5) / g
+        cy, cx = torch.meshgrid(c, c, indexing="ij")
+        centers = torch.stack([cx.reshape(-1), cy.reshape(-1)], dim=-1)  # (P, 2) canvas fractions (x, y)
+        freqs = (2.0 ** torch.arange(self.patch_fourier, device=dev, dtype=torch.float32)) * torch.pi
+        ang = centers[:, :, None] * freqs  # (P, 2, F)
+        fourier = torch.cat([ang.sin(), ang.cos()], dim=-1).reshape(P, -1)  # (P, 4F)
+        pos = self.patch_pos_proj(fourier.to(patch_feats.dtype))
+        return self.patch_proj(patch_feats) + pos.unsqueeze(0) + self.patch_type
 
 
 __all__ = ["AttributeTokenizer", "AttributeTransformer", "AttentionPooler", "AttributeStage", "ElementStage"]

@@ -208,8 +208,9 @@ def build_stages(
     max_slots: int,
     num_attributes: int,
     one_stage_layers: int = 4,
+    patch_dim: int = 0,
 ):
-    """Return (attr_stage, elem_stage) for 'two-stage' or 'one-stage'."""
+    """Return (attr_stage, elem_stage) for 'two-stage' or 'one-stage'. patch_dim > 0: spatial image tokens (two-stage)."""
     common = dict(
         img_dim=img_dim,
         text_render_dim=text_render_dim,
@@ -222,9 +223,12 @@ def build_stages(
     if architecture == "two-stage":
         return (
             AttributeStage(**common),
-            ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=max_slots, num_attributes=num_attributes),
+            ElementStage(D_elem=D_elem, num_roles=num_roles, max_slots=max_slots, num_attributes=num_attributes,
+                         patch_dim=patch_dim),
         )
     if architecture == "one-stage":
+        if patch_dim:
+            raise ValueError("patch tokens are only implemented for the two-stage architecture")
         return (
             FlatAttributeStage(**common),
             OneStageElementStage(
