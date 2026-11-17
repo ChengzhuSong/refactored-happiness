@@ -33,6 +33,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--column", default="text_render_embedding")
     parser.add_argument("--checkpoint", type=Path, default=Path("checkpoints/text_render_autoencoder/best_epoch.pth"))
     parser.add_argument("--image-size", type=int, default=128)
+    parser.add_argument(
+        "--resize",
+        choices=["thumbnail", "fit"],
+        default="thumbnail",
+        help="thumbnail: only shrink (images smaller than image-size keep their real pixel size, which leaks text size); "
+        "fit: scale up or down so the longer side equals image-size (2026-11-09)",
+    )
     parser.add_argument("--latent-dim", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -81,10 +88,15 @@ def resolve_image_path(base_dir: Path, value: str) -> Path:
     return base_dir / path
 
 
-def load_rgba_letterbox(path: Path, image_size: int) -> torch.Tensor:
+def load_rgba_letterbox(path: Path, image_size: int, resize: str = "thumbnail") -> torch.Tensor:
     with Image.open(path) as source:
         image = ImageOps.exif_transpose(source).convert("RGBA")
-        image.thumbnail((image_size, image_size), Image.Resampling.BICUBIC)
+        if resize == "fit":  # same scale for every text: the longer side becomes image_size, aspect ratio kept
+            scale = image_size / max(image.width, image.height, 1)
+            size = (min(image_size, max(1, round(image.width * scale))), min(image_size, max(1, round(image.height * scale))))
+            image = image.resize(size, Image.Resampling.BICUBIC)
+        else:
+            image.thumbnail((image_size, image_size), Image.Resampling.BICUBIC)
         canvas = Image.new("RGBA", (image_size, image_size), (0, 0, 0, 0))
         left = (image_size - image.width) // 2
         top = (image_size - image.height) // 2
@@ -95,7 +107,9 @@ def load_rgba_letterbox(path: Path, image_size: int) -> torch.Tensor:
 
 
 class TextImageDataset(Dataset):
-    def __init__(self, table: pd.DataFrame, base_dir: Path, image_size: int, limit: int | None = None):
+    def __init__(
+        self, table: pd.DataFrame, base_dir: Path, image_size: int, limit: int | None = None, resize: str = "thumbnail"
+    ):
         font = pd.to_numeric(table["font"], errors="coerce").fillna(0).to_numpy()
         mask = font != 0
         rows = table.loc[mask, ["image"]].reset_index(drop=True)
@@ -103,12 +117,13 @@ class TextImageDataset(Dataset):
             rows = rows.iloc[:limit].reset_index(drop=True)
         self.paths = [resolve_image_path(base_dir, value) for value in rows["image"].tolist()]
         self.image_size = image_size
+        self.resize = resize
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        return load_rgba_letterbox(self.paths[index], self.image_size)
+        return load_rgba_letterbox(self.paths[index], self.image_size, self.resize)
 
 
 class TextRenderAutoencoder(nn.Module):
@@ -181,7 +196,7 @@ def load_model(path: Path, device: torch.device) -> TextRenderAutoencoder:
 def train(args: argparse.Namespace, device: torch.device) -> None:
     table_path = source_path(args.base_dir, args.train_split, args.source_suffix)
     table = read_table(table_path, columns=["image", "font"])
-    dataset = TextImageDataset(table, args.base_dir, args.image_size, args.limit)
+    dataset = TextImageDataset(table, args.base_dir, args.image_size, args.limit, args.resize)
     if len(dataset) == 0:
         raise RuntimeError("No text images found for autoencoder training")
     loader = DataLoader(
@@ -220,6 +235,7 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
                     "best_train_mse": best,
                     "train_split": args.train_split,
                     "source_path": str(table_path),
+                    "resize": args.resize,
                 },
             )
             print("saved", args.checkpoint)
@@ -246,7 +262,10 @@ def encode_split(args: argparse.Namespace, split: str, model: TextRenderAutoenco
     for start in range(0, len(text_rows), args.batch_size):
         rows = text_rows[start : start + args.batch_size]
         images = torch.stack(
-            [load_rgba_letterbox(resolve_image_path(args.base_dir, df.iloc[int(i)]["image"]), model.image_size) for i in rows],
+            [
+                load_rgba_letterbox(resolve_image_path(args.base_dir, df.iloc[int(i)]["image"]), model.image_size, args.resize)
+                for i in rows
+            ],
             dim=0,
         ).to(device)
         with torch.inference_mode():
@@ -271,6 +290,7 @@ def encode_split(args: argparse.Namespace, split: str, model: TextRenderAutoenco
                 "checkpoint": str(args.checkpoint),
                 "image_size": model.image_size,
                 "latent_dim": model.latent_dim,
+                "resize": args.resize,
                 "text_rows_encoded": int(len(text_rows)),
                 "rows": int(len(df)),
             },
